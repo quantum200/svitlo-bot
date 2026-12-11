@@ -348,6 +348,26 @@ async def force_on(secret: str):
 
 
 # === ДНЕВНАЯ СТАТИСТИКА ===
+def _hhmm_to_mins(t_str: str, is_end: bool = False) -> int:
+    h, m = map(int, t_str.strip().split(":"))
+    if is_end and h == 0 and m == 0:
+        return 24 * 60
+    return h * 60 + m
+
+
+def _calc_scheduled_minutes(slots: list[str]) -> int:
+    total = 0
+    for slot in slots:
+        if "-" not in slot:
+            continue
+        start_s, end_s = slot.split("-", 1)
+        s_min = _hhmm_to_mins(start_s, is_end=False)
+        e_min = _hhmm_to_mins(end_s, is_end=True)
+        if e_min > s_min:
+            total += (e_min - s_min)
+    return total
+
+
 def build_daily_report() -> str:
     now = datetime.now(TZ)
     day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -370,11 +390,17 @@ def build_daily_report() -> str:
 
         total_sec += int((end - start).total_seconds())
 
-    h, m = divmod(total_sec // 60, 60)
+    h, rem = divmod(total_sec, 3600)
+    m, s = divmod(rem, 60)
+
+    sched_mins = _calc_scheduled_minutes(load_schedule())
+    sh, sm = divmod(sched_mins, 60)
+
     date_str = now.strftime("%d.%m.%Y")
     return (
         f"📊 <b>Итоги дня ({date_str}):</b>\n"
-        f"Без света за сегодня: <b>{h} ч {m:02d} мин</b>"
+        f"• Реально без света: <b>{h} ч {m:02d} мин {s:02d} сек</b>\n"
+        f"• По графику (группа {DTEK_GROUP}): <b>{sh} ч {sm:02d} мин</b>"
     )
 
 
