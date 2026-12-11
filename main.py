@@ -17,6 +17,8 @@ SECRET_KEY = os.getenv("SECRET_KEY", "my_secret_123")
 ECOFLOW_WINDOW_MINUTES = int(os.getenv("ECOFLOW_WINDOW_MINUTES", "5"))
 ALERTS_TOKEN = os.getenv("ALERTS_TOKEN", "").strip()
 ALERTS_REGION_UID = os.getenv("ALERTS_REGION_UID", "31").strip()  # 31 = Киев
+DTEK_GROUP = os.getenv("DTEK_GROUP", "46.1").strip()
+YASNO_URL = "https://app.yasno.ua/api/blackout-service/public/shutdowns/regions/25/dsos/902/planned-outages"
 TZ = ZoneInfo("Europe/Kyiv")
 
 app = FastAPI(title="Home Power Monitor Bot")
@@ -24,9 +26,11 @@ scheduler = AsyncIOScheduler(timezone=TZ)
 DB_PATH = "power.db"
 SCHEDULE_PATH = "schedule.json"
 
-# Состояние в памяти для тревог и напоминаний
+# Состояние в памяти
 last_alert_status: str | None = None
 sent_warnings: set[str] = set()
+last_today_signature: str | None = None
+last_tomorrow_signature: str | None = None
 
 
 # === БАЗА ДАННЫХ И ФАЙЛ ГРАФИКА ===
@@ -59,10 +63,15 @@ def load_schedule() -> list[str]:
     return data.get("slots", [])
 
 
+def save_schedule(slots: list[str]):
+    with open(SCHEDULE_PATH, "w", encoding="utf-8") as f:
+        json.dump({"slots": slots}, f, ensure_ascii=False, indent=2)
+
+
 # === РАБОТА С TELEGRAM API ===
 async def send_tg(text: str) -> int | None:
     if not BOT_TOKEN or not CHAT_ID:
-        print("[WARN] Не заполнены BOT_TOKEN или CHAT_ID в файле .env")
+        print("[WARN] Не заполнены BOT_TOKEN или CHAT_ID")
         return None
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     async with httpx.AsyncClient(timeout=15) as client:
@@ -104,12 +113,11 @@ async def check_air_raid_alert():
             resp = await client.get(url, headers=headers)
             if resp.status_code != 200:
                 return
-            current = resp.text.strip().strip('"')  # "A" (тревога), "P" (частично), "N" (нет)
+            current = resp.text.strip().strip('"')
     except Exception as e:
         print("[ALERTS ERROR]", e)
         return
 
-    # При первом запуске просто запоминаем текущий статус, чтобы не спамить
     if last_alert_status is None:
         last_alert_status = current
         return
@@ -123,7 +131,89 @@ async def check_air_raid_alert():
         last_alert_status = current
 
 
-# === МОДУЛЬ 2: ПРЕДУПРЕЖДЕНИЕ ЗА 15 МИНУТ ДО ГРАФИКА ===
+# === МОДУЛЬ 2: АВТО-ГРАФИКИ ДТЕК / YASNO (ГРУППА 46.1) ===
+def _mins_to_hhmm(val) -> str:
+    if isinstance(val, str) and ":" in val:
+        return val[:5]
+    mins = int(val)
+    h, m = divmod(mins, 60)
+    return f"{h:02d}:{m:02d}"
+
+
+def _extract_definite_slots(day_data: dict) -> list[str]:
+    slots = []
+    for item in day_data.get("slots", []):
+        if str(item.get("type", "")).lower() == "definite":
+            start = _mins_to_hhmm(item["start"])
+            end = _mins_to_hhmm(item["end"])
+            slots.append(f"{start}-{end}")
+    return slots
+
+
+def _format_schedule_msg(title: str, date_str: str, status: str, slots: list[str]) -> str:
+    header = f"📅 <b>{title}</b> ({date_str})\nГруппа <b>{DTEK_GROUP}</b> (ДТЕК Киев)\n"
+    if status == "EmergencyShutdowns":
+        return header + "\n⚠️ <b>Экстренные отключения!</b> Графики временно не действуют."
+    if not slots:
+        return header + "\n✅ Плановых отключений не ожидается."
+    lines = [f"• {s.replace('-', ' – ')}" for s in slots]
+    return header + "\n<b>Отключения:</b>\n" + "\n".join(lines)
+
+
+async def fetch_yasno_schedule(force_send: bool = False) -> dict:
+    global last_today_signature, last_tomorrow_signature
+
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            resp = await client.get(YASNO_URL)
+            if resp.status_code != 200:
+                return {"ok": False, "error": f"HTTP {resp.status_code}"}
+            data = resp.json()
+    except Exception as e:
+        print("[YASNO ERROR]", e)
+        return {"ok": False, "error": str(e)}
+
+    group_data = data.get(DTEK_GROUP)
+    if not group_data:
+        return {"ok": False, "error": f"Группа {DTEK_GROUP} не найдена в ответе API"}
+
+    today_obj = group_data.get("today") or {}
+    tomorrow_obj = group_data.get("tomorrow") or {}
+
+    today_slots = _extract_definite_slots(today_obj)
+    today_status = today_obj.get("status", "")
+    today_date = str(today_obj.get("date", datetime.now(TZ).strftime("%Y-%m-%d")))[:10]
+
+    # Всегда синхронизируем сегодняшние слоты для напоминаний за 15 минут
+    if today_status != "EmergencyShutdowns":
+        save_schedule(today_slots)
+
+    today_sig = f"{today_date}|{today_status}|{','.join(today_slots)}"
+    if force_send or (last_today_signature is not None and today_sig != last_today_signature):
+        title = "График на сегодня" if force_send else "Обновился график на сегодня"
+        await send_tg(_format_schedule_msg(title, today_date, today_status, today_slots))
+    last_today_signature = today_sig
+
+    # Проверяем график на завтра (когда вечером его выложат)
+    tomorrow_status = tomorrow_obj.get("status", "")
+    tomorrow_slots = _extract_definite_slots(tomorrow_obj)
+    tomorrow_date = str(tomorrow_obj.get("date", ""))[:10]
+
+    if tomorrow_status and tomorrow_status != "WaitingForSchedule":
+        tomorrow_sig = f"{tomorrow_date}|{tomorrow_status}|{','.join(tomorrow_slots)}"
+        if force_send or (tomorrow_sig != last_tomorrow_signature):
+            await send_tg(_format_schedule_msg("График на завтра", tomorrow_date, tomorrow_status, tomorrow_slots))
+        last_tomorrow_signature = tomorrow_sig
+
+    return {
+        "ok": True,
+        "group": DTEK_GROUP,
+        "today": {"date": today_date, "status": today_status, "slots": today_slots},
+        "tomorrow": {"date": tomorrow_date, "status": tomorrow_status, "slots": tomorrow_slots},
+    }
+
+
+# === МОДУЛЬ 3: ПРЕДУПРЕЖДЕНИЕ ЗА 15 МИНУТ ДО ГРАФИКА ===
 async def check_schedule_warning():
     now = datetime.now(TZ)
     target_time = (now + timedelta(minutes=15)).strftime("%H:%M")
@@ -131,7 +221,6 @@ async def check_schedule_warning():
 
     slots = load_schedule()
     for slot in slots:
-        # Ожидаем формат "HH:MM-HH:MM", например "14:00-18:00"
         if "-" not in slot:
             continue
         start_str, end_str = [part.strip() for part in slot.split("-", 1)]
@@ -141,18 +230,18 @@ async def check_schedule_warning():
             sent_warnings.add(warn_key)
             await send_tg(
                 f"⚡ <b>Через 15 минут плановое отключение</b>\n"
-                f"По графику: с {start_str} до {end_str}"
+                f"По графику (группа {DTEK_GROUP}): с {start_str} до {end_str}"
             )
 
 
-# === ПРИЁМ СИГНАЛОВ ОТ IPHONE ===
+# === ПРИЁМ СИГНАЛОВ ОТ IPHONE И РУЧНОЕ УПРАВЛЕНИЕ ===
 class PowerEvent(BaseModel):
     status: str  # "off" или "on"
     secret: str
 
 
 class ScheduleUpdate(BaseModel):
-    slots: list[str]  # Например: ["09:00-13:00", "18:00-22:00"]
+    slots: list[str]
     secret: str
 
 
@@ -160,18 +249,23 @@ class ScheduleUpdate(BaseModel):
 async def healthcheck():
     return {
         "status": "running",
+        "group": DTEK_GROUP,
         "time_kyiv": datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S"),
         "alerts_enabled": bool(ALERTS_TOKEN),
         "schedule_slots": load_schedule()
     }
 
 
+@app.get("/dtek-check")
+async def trigger_dtek_check():
+    return await fetch_yasno_schedule(force_send=True)
+
+
 @app.post("/schedule")
 async def update_schedule(data: ScheduleUpdate):
     if data.secret != SECRET_KEY:
         raise HTTPException(status_code=403, detail="Неверный secret")
-    with open(SCHEDULE_PATH, "w", encoding="utf-8") as f:
-        json.dump({"slots": data.slots}, f, ensure_ascii=False, indent=2)
+    save_schedule(data.slots)
     return {"ok": True, "slots": data.slots}
 
 
@@ -315,7 +409,10 @@ async def startup_event():
     scheduler.add_job(send_weekly_report, "cron", day_of_week="sun", hour=23, minute=59)
     scheduler.add_job(check_air_raid_alert, "interval", seconds=30)
     scheduler.add_job(check_schedule_warning, "interval", minutes=1)
+    scheduler.add_job(fetch_yasno_schedule, "interval", minutes=15)
     scheduler.start()
+    # Подтягиваем график сразу при запуске сервера (без спама в канал)
+    await fetch_yasno_schedule(force_send=False)
 
 
 if __name__ == "__main__":
