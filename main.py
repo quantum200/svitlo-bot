@@ -30,8 +30,6 @@ SCHEDULE_PATH = "schedule.json"
 last_alert_status: str | None = None
 sent_warnings: set[str] = set()
 sent_schedules: dict[str, str] = {}  # { "2026-12-12": "status|slots" }
-last_today_signature: str | None = None
-last_tomorrow_signature: str | None = None
 
 
 # === БАЗА ДАННЫХ И ФАЙЛ ГРАФИКА ===
@@ -349,6 +347,47 @@ async def force_on(secret: str):
     return {"ok": True}
 
 
+# === ДНЕВНАЯ СТАТИСТИКА ===
+def build_daily_report() -> str:
+    now = datetime.now(TZ)
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    total_sec = 0
+
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT start_time, end_time FROM outages")
+    rows = cur.fetchall()
+    conn.close()
+
+    for start_str, end_str in rows:
+        start = datetime.fromisoformat(start_str)
+        end = datetime.fromisoformat(end_str) if end_str else now
+
+        if end <= day_start:
+            continue
+        if start < day_start:
+            start = day_start
+
+        total_sec += int((end - start).total_seconds())
+
+    h, m = divmod(total_sec // 60, 60)
+    date_str = now.strftime("%d.%m.%Y")
+    return (
+        f"📊 <b>Итоги дня ({date_str}):</b>\n"
+        f"Без света за сегодня: <b>{h} ч {m:02d} мин</b>"
+    )
+
+
+async def send_daily_report():
+    await send_tg(build_daily_report())
+
+
+@app.get("/stats-day")
+async def trigger_daily_stats():
+    await send_daily_report()
+    return {"sent": True}
+
+
 # === НЕДЕЛЬНАЯ СТАТИСТИКА ===
 def build_weekly_report() -> str:
     now = datetime.now(TZ)
@@ -410,6 +449,7 @@ async def trigger_stats():
 async def startup_event():
     init_db()
     init_schedule()
+    scheduler.add_job(send_daily_report, "cron", hour=23, minute=58)
     scheduler.add_job(send_weekly_report, "cron", day_of_week="sun", hour=23, minute=59)
     scheduler.add_job(check_air_raid_alert, "interval", seconds=30)
     scheduler.add_job(check_schedule_warning, "interval", minutes=1)
