@@ -29,6 +29,7 @@ SCHEDULE_PATH = "schedule.json"
 # Состояние в памяти
 last_alert_status: str | None = None
 sent_warnings: set[str] = set()
+sent_schedules: dict[str, str] = {}  # { "2026-12-12": "status|slots" }
 last_today_signature: str | None = None
 last_tomorrow_signature: str | None = None
 
@@ -161,8 +162,6 @@ def _format_schedule_msg(title: str, date_str: str, status: str, slots: list[str
 
 
 async def fetch_yasno_schedule(force_send: bool = False) -> dict:
-    global last_today_signature, last_tomorrow_signature
-
     try:
         async with httpx.AsyncClient(timeout=15) as client:
             resp = await client.get(YASNO_URL)
@@ -184,26 +183,31 @@ async def fetch_yasno_schedule(force_send: bool = False) -> dict:
     today_status = today_obj.get("status", "")
     today_date = str(today_obj.get("date", datetime.now(TZ).strftime("%Y-%m-%d")))[:10]
 
-    # Всегда синхронизируем сегодняшние слоты для напоминаний за 15 минут
+    # Синхронизируем сегодняшние слоты для напоминаний за 15 минут
     if today_status != "EmergencyShutdowns":
         save_schedule(today_slots)
 
-    today_sig = f"{today_date}|{today_status}|{','.join(today_slots)}"
-    if force_send or (last_today_signature is not None and today_sig != last_today_signature):
-        title = "График на сегодня" if force_send else "Обновился график на сегодня"
-        await send_tg(_format_schedule_msg(title, today_date, today_status, today_slots))
-    last_today_signature = today_sig
+    today_val = f"{today_status}|{','.join(today_slots)}"
+    if force_send:
+        await send_tg(_format_schedule_msg("График на сегодня", today_date, today_status, today_slots))
+    elif today_date in sent_schedules and sent_schedules[today_date] != today_val:
+        await send_tg(_format_schedule_msg("Обновился график на сегодня", today_date, today_status, today_slots))
+    sent_schedules[today_date] = today_val
 
-    # Проверяем график на завтра (когда вечером его выложат)
+    # Проверяем график на завтра
     tomorrow_status = tomorrow_obj.get("status", "")
     tomorrow_slots = _extract_definite_slots(tomorrow_obj)
     tomorrow_date = str(tomorrow_obj.get("date", ""))[:10]
 
-    if tomorrow_status and tomorrow_status != "WaitingForSchedule":
-        tomorrow_sig = f"{tomorrow_date}|{tomorrow_status}|{','.join(tomorrow_slots)}"
-        if force_send or (tomorrow_sig != last_tomorrow_signature):
-            await send_tg(_format_schedule_msg("График на завтра", tomorrow_date, tomorrow_status, tomorrow_slots))
-        last_tomorrow_signature = tomorrow_sig
+    if tomorrow_status and tomorrow_status != "WaitingForSchedule" and tomorrow_date:
+        tomorrow_val = f"{tomorrow_status}|{','.join(tomorrow_slots)}"
+        is_new = tomorrow_date not in sent_schedules
+        is_changed = (not is_new) and (sent_schedules[tomorrow_date] != tomorrow_val)
+
+        if force_send or is_new or is_changed:
+            title = "Обновился график на завтра" if is_changed else "График на завтра"
+            await send_tg(_format_schedule_msg(title, tomorrow_date, tomorrow_status, tomorrow_slots))
+        sent_schedules[tomorrow_date] = tomorrow_val
 
     return {
         "ok": True,
