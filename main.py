@@ -50,20 +50,39 @@ def init_db():
 def init_schedule():
     if not os.path.exists(SCHEDULE_PATH):
         with open(SCHEDULE_PATH, "w", encoding="utf-8") as f:
-            json.dump({"slots": []}, f, ensure_ascii=False, indent=2)
+            json.dump({}, f, ensure_ascii=False, indent=2)
 
 
-def load_schedule() -> list[str]:
+def load_schedule(date_str: str | None = None) -> list[str]:
     if not os.path.exists(SCHEDULE_PATH):
         return []
     with open(SCHEDULE_PATH, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    return data.get("slots", [])
+        try:
+            data = json.load(f)
+        except Exception:
+            return []
+    if not isinstance(data, dict):
+        return []
+    if not date_str:
+        date_str = datetime.now(TZ).strftime("%Y-%m-%d")
+    return data.get(date_str, [])
 
 
-def save_schedule(slots: list[str]):
+def save_schedule(slots: list[str], date_str: str | None = None):
+    data = {}
+    if os.path.exists(SCHEDULE_PATH):
+        with open(SCHEDULE_PATH, "r", encoding="utf-8") as f:
+            try:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+    if not date_str:
+        date_str = datetime.now(TZ).strftime("%Y-%m-%d")
+    data[date_str] = slots
     with open(SCHEDULE_PATH, "w", encoding="utf-8") as f:
-        json.dump({"slots": slots}, f, ensure_ascii=False, indent=2)
+        json.dump(data, f, ensure_ascii=False, indent=2)
 
 
 # === РАБОТА С TELEGRAM API ===
@@ -187,7 +206,8 @@ def _format_schedule_msg(title: str, date_str: str, status: str, slots: list[str
 
 def get_expected_power_on_text(now: datetime) -> str:
     now_mins = now.hour * 60 + now.minute
-    for slot in load_schedule():
+    date_str = now.strftime("%Y-%m-%d")
+    for slot in load_schedule(date_str):
         if "-" not in slot:
             continue
         start_s, end_s = slot.split("-", 1)
@@ -201,7 +221,8 @@ def get_expected_power_on_text(now: datetime) -> str:
 
 def get_next_outage_text(now: datetime) -> str:
     now_mins = now.hour * 60 + now.minute
-    for slot in load_schedule():
+    date_str = now.strftime("%Y-%m-%d")
+    for slot in load_schedule(date_str):
         if "-" not in slot:
             continue
         start_s, end_s = slot.split("-", 1)
@@ -233,9 +254,9 @@ async def fetch_yasno_schedule(force_send: bool = False) -> dict:
     today_status = today_obj.get("status", "")
     today_date = str(today_obj.get("date", datetime.now(TZ).strftime("%Y-%m-%d")))[:10]
 
-    # Синхронизируем сегодняшние слоты для напоминаний за 15 минут
+    # Синхронизируем сегодняшние слоты с привязкой к дате
     if today_status != "EmergencyShutdowns":
-        save_schedule(today_slots)
+        save_schedule(today_slots, today_date)
 
     today_val = f"{today_status}|{','.join(today_slots)}"
     if force_send:
@@ -250,6 +271,9 @@ async def fetch_yasno_schedule(force_send: bool = False) -> dict:
     tomorrow_date = str(tomorrow_obj.get("date", ""))[:10]
 
     if tomorrow_status and tomorrow_status != "WaitingForSchedule" and tomorrow_date:
+        if tomorrow_status != "EmergencyShutdowns":
+            save_schedule(tomorrow_slots, tomorrow_date)
+
         tomorrow_val = f"{tomorrow_status}|{','.join(tomorrow_slots)}"
         is_new = tomorrow_date not in sent_schedules
         is_changed = (not is_new) and (sent_schedules[tomorrow_date] != tomorrow_val)
@@ -270,15 +294,16 @@ async def fetch_yasno_schedule(force_send: bool = False) -> dict:
 # === МОДУЛЬ 3: ПРЕДУПРЕЖДЕНИЕ ЗА 15 МИНУТ ДО ГРАФИКА ===
 async def check_schedule_warning():
     now = datetime.now(TZ)
-    target_time = (now + timedelta(minutes=15)).strftime("%H:%M")
-    today_str = now.strftime("%Y-%m-%d")
+    target_dt = now + timedelta(minutes=15)
+    target_time = target_dt.strftime("%H:%M")
+    target_date = target_dt.strftime("%Y-%m-%d")
 
-    slots = load_schedule()
+    slots = load_schedule(target_date)
     for slot in slots:
         if "-" not in slot:
             continue
         start_str, end_str = [part.strip() for part in slot.split("-", 1)]
-        warn_key = f"{today_str}_{start_str}"
+        warn_key = f"{target_date}_{start_str}"
 
         if start_str == target_time and warn_key not in sent_warnings:
             sent_warnings.add(warn_key)
@@ -460,7 +485,7 @@ def build_daily_report() -> str:
     h, rem = divmod(total_sec, 3600)
     m, s = divmod(rem, 60)
 
-    sched_mins = _calc_scheduled_minutes(load_schedule())
+    sched_mins = _calc_scheduled_minutes(load_schedule(now.strftime("%Y-%m-%d")))
     sh, sm = divmod(sched_mins, 60)
 
     date_str = now.strftime("%d.%m.%Y")
