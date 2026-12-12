@@ -99,23 +99,28 @@ async def edit_tg(message_id: int, text: str):
         })
 
 
-# === МОДУЛЬ 1: ТРЕВОГИ (alerts.in.ua) ===
+# === МОДУЛЬ 1: ТРЕВОГИ (ubilling.net.ua, без токена) ===
 async def check_air_raid_alert():
     global last_alert_status
-    if not ALERTS_TOKEN:
-        return
+    url = "https://ubilling.net.ua/aerialalerts/"
 
-    url = f"https://api.alerts.in.ua/v1/iot/active_air_raid_alerts/{ALERTS_REGION_UID}.json"
-    headers = {"Authorization": f"Bearer {ALERTS_TOKEN}"}
     try:
         async with httpx.AsyncClient(timeout=10) as client:
-            resp = await client.get(url, headers=headers)
+            resp = await client.get(url)
             if resp.status_code != 200:
                 return
-            current = resp.text.strip().strip('"')
+            data = resp.json()
     except Exception as e:
         print("[ALERTS ERROR]", e)
         return
+
+    states = data.get("states") or {}
+    kyiv = states.get("м. Київ") or states.get("Київ")
+    if not isinstance(kyiv, dict):
+        return
+
+    is_alert = bool(kyiv.get("alertnow", False))
+    current = "A" if is_alert else "N"
 
     if last_alert_status is None:
         last_alert_status = current
@@ -123,9 +128,9 @@ async def check_air_raid_alert():
 
     if current != last_alert_status:
         now_str = datetime.now(TZ).strftime("%H:%M")
-        if current in ("A", "P") and last_alert_status == "N":
+        if current == "A":
             await send_tg(f"🚨 <b>Воздушная тревога!</b> ({now_str})")
-        elif current == "N" and last_alert_status in ("A", "P"):
+        else:
             await send_tg(f"✅ <b>Отбой воздушной тревоги</b> ({now_str})")
         last_alert_status = current
 
