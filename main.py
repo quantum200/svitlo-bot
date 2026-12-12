@@ -15,10 +15,9 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 CHAT_ID = os.getenv("CHAT_ID", "")
 SECRET_KEY = os.getenv("SECRET_KEY", "my_secret_123")
 ECOFLOW_WINDOW_MINUTES = int(os.getenv("ECOFLOW_WINDOW_MINUTES", "5"))
-ALERTS_TOKEN = os.getenv("ALERTS_TOKEN", "").strip()
-ALERTS_REGION_UID = os.getenv("ALERTS_REGION_UID", "31").strip()  # 31 = Киев
 DTEK_GROUP = os.getenv("DTEK_GROUP", "46.1").strip()
 YASNO_URL = "https://app.yasno.ua/api/blackout-service/public/shutdowns/regions/25/dsos/902/planned-outages"
+ALERTS_URL = "https://ubilling.net.ua/aerialalerts/"
 TZ = ZoneInfo("Europe/Kyiv")
 
 app = FastAPI(title="Home Power Monitor Bot")
@@ -100,26 +99,30 @@ async def edit_tg(message_id: int, text: str):
 
 
 # === МОДУЛЬ 1: ТРЕВОГИ (ubilling.net.ua, без токена) ===
-async def check_air_raid_alert():
-    global last_alert_status
-    url = "https://ubilling.net.ua/aerialalerts/"
-
+async def fetch_kyiv_alert_state() -> bool | None:
     try:
         async with httpx.AsyncClient(timeout=10) as client:
-            resp = await client.get(url)
+            resp = await client.get(ALERTS_URL)
             if resp.status_code != 200:
-                return
+                return None
             data = resp.json()
     except Exception as e:
         print("[ALERTS ERROR]", e)
-        return
+        return None
 
     states = data.get("states") or {}
     kyiv = states.get("м. Київ") or states.get("Київ")
     if not isinstance(kyiv, dict):
+        return None
+    return bool(kyiv.get("alertnow", False))
+
+
+async def check_air_raid_alert():
+    global last_alert_status
+    is_alert = await fetch_kyiv_alert_state()
+    if is_alert is None:
         return
 
-    is_alert = bool(kyiv.get("alertnow", False))
     current = "A" if is_alert else "N"
 
     if last_alert_status is None:
@@ -135,6 +138,17 @@ async def check_air_raid_alert():
         last_alert_status = current
 
 
+@app.get("/alert-test")
+async def test_air_raid_alert():
+    is_alert = await fetch_kyiv_alert_state()
+    if is_alert is None:
+        return {"ok": False, "error": "Не удалось получить данные от ubilling.net.ua"}
+
+    status_text = "🚨 Сейчас в Киеве ТРЕВОГА" if is_alert else "✅ Сейчас в Киеве тревоги нет"
+    await send_tg(f"🧪 <b>Проверка модуля тревог:</b>\nAPI работает. {status_text}.")
+    return {"ok": True, "kyiv_alert_now": is_alert}
+
+
 # === МОДУЛЬ 2: АВТО-ГРАФИКИ ДТЕК / YASNO (ГРУППА 46.1) ===
 def _mins_to_hhmm(val) -> str:
     if isinstance(val, str) and ":" in val:
@@ -142,6 +156,13 @@ def _mins_to_hhmm(val) -> str:
     mins = int(val)
     h, m = divmod(mins, 60)
     return f"{h:02d}:{m:02d}"
+
+
+def _hhmm_to_mins(t_str: str, is_end: bool = False) -> int:
+    h, m = map(int, t_str.strip().split(":"))
+    if is_end and h == 0 and m == 0:
+        return 24 * 60
+    return h * 60 + m
 
 
 def _extract_definite_slots(day_data: dict) -> list[str]:
@@ -162,6 +183,32 @@ def _format_schedule_msg(title: str, date_str: str, status: str, slots: list[str
         return header + "\n✅ Плановых отключений не ожидается."
     lines = [f"• {s.replace('-', ' – ')}" for s in slots]
     return header + "\n<b>Отключения:</b>\n" + "\n".join(lines)
+
+
+def get_expected_power_on_text(now: datetime) -> str:
+    now_mins = now.hour * 60 + now.minute
+    for slot in load_schedule():
+        if "-" not in slot:
+            continue
+        start_s, end_s = slot.split("-", 1)
+        s_min = _hhmm_to_mins(start_s, is_end=False)
+        e_min = _hhmm_to_mins(end_s, is_end=True)
+        # Допуск 20 минут, если выключили чуть раньше графика
+        if (s_min - 20) <= now_mins < e_min:
+            return f"\nПо графику должны дать в <b>{end_s.strip()}</b>"
+    return "\n<i>(Вне графика)</i>"
+
+
+def get_next_outage_text(now: datetime) -> str:
+    now_mins = now.hour * 60 + now.minute
+    for slot in load_schedule():
+        if "-" not in slot:
+            continue
+        start_s, end_s = slot.split("-", 1)
+        s_min = _hhmm_to_mins(start_s, is_end=False)
+        if s_min > now_mins:
+            return f"\nСледующее отключение по графику: <b>{start_s.strip()} – {end_s.strip()}</b>"
+    return "\nСегодня плановых отключений больше нет"
 
 
 async def fetch_yasno_schedule(force_send: bool = False) -> dict:
@@ -258,7 +305,7 @@ async def healthcheck():
         "status": "running",
         "group": DTEK_GROUP,
         "time_kyiv": datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S"),
-        "alerts_enabled": bool(ALERTS_TOKEN),
+        "alerts_source": "ubilling.net.ua",
         "schedule_slots": load_schedule()
     }
 
@@ -294,7 +341,8 @@ async def power_event(event: PowerEvent):
         )
         active = cur.fetchone()
         if not active:
-            msg_id = await send_tg(f"🔴 <b>Свет пропал</b> в {now.strftime('%H:%M')}")
+            expected_text = get_expected_power_on_text(now)
+            msg_id = await send_tg(f"🔴 <b>Свет пропал</b> в {now.strftime('%H:%M')}{expected_text}")
             cur.execute(
                 "INSERT INTO outages (start_time, is_ecoflow, message_id) VALUES (?, 0, ?)",
                 (now_str, msg_id)
@@ -308,9 +356,10 @@ async def power_event(event: PowerEvent):
                 conn.commit()
                 total_mins = int((now - start_dt).total_seconds() // 60)
                 h, m = divmod(total_mins, 60)
+                next_text = get_next_outage_text(now)
                 await send_tg(
                     f"🟢 <b>Свет дали</b> в {now.strftime('%H:%M')}\n"
-                    f"Не было: {h} ч {m:02d} мин"
+                    f"Не было: {h} ч {m:02d} мин{next_text}"
                 )
 
     elif status == "on":
@@ -326,7 +375,8 @@ async def power_event(event: PowerEvent):
             if is_ecoflow == 0 and elapsed_minutes <= ECOFLOW_WINDOW_MINUTES:
                 cur.execute("UPDATE outages SET is_ecoflow = 1 WHERE id = ?", (outage_id,))
                 conn.commit()
-                updated_text = f"🔴 <b>Свет пропал</b> в {start_dt.strftime('%H:%M')} (питание от EcoFlow)"
+                expected_text = get_expected_power_on_text(start_dt)
+                updated_text = f"🔴 <b>Свет пропал</b> в {start_dt.strftime('%H:%M')} (питание от EcoFlow){expected_text}"
                 if msg_id:
                     await edit_tg(msg_id, updated_text)
                 else:
@@ -336,9 +386,10 @@ async def power_event(event: PowerEvent):
                 conn.commit()
                 total_mins = int((now - start_dt).total_seconds() // 60)
                 h, m = divmod(total_mins, 60)
+                next_text = get_next_outage_text(now)
                 await send_tg(
                     f"🟢 <b>Свет дали</b> в {now.strftime('%H:%M')}\n"
-                    f"Не было: {h} ч {m:02d} мин"
+                    f"Не было: {h} ч {m:02d} мин{next_text}"
                 )
 
     conn.close()
@@ -361,19 +412,16 @@ async def force_on(secret: str):
         conn.commit()
         total_mins = int((now - start_dt).total_seconds() // 60)
         h, m = divmod(total_mins, 60)
-        await send_tg(f"🟢 <b>Свет дали</b> в {now.strftime('%H:%M')} (подтверждено вручную)\nНе было: {h} ч {m:02d} мин")
+        next_text = get_next_outage_text(now)
+        await send_tg(
+            f"🟢 <b>Свет дали</b> в {now.strftime('%H:%M')} (подтверждено вручную)\n"
+            f"Не было: {h} ч {m:02d} мин{next_text}"
+        )
     conn.close()
     return {"ok": True}
 
 
 # === ДНЕВНАЯ СТАТИСТИКА ===
-def _hhmm_to_mins(t_str: str, is_end: bool = False) -> int:
-    h, m = map(int, t_str.strip().split(":"))
-    if is_end and h == 0 and m == 0:
-        return 24 * 60
-    return h * 60 + m
-
-
 def _calc_scheduled_minutes(slots: list[str]) -> int:
     total = 0
     for slot in slots:
@@ -500,7 +548,6 @@ async def startup_event():
     scheduler.add_job(check_schedule_warning, "interval", minutes=1)
     scheduler.add_job(fetch_yasno_schedule, "interval", minutes=15)
     scheduler.start()
-    # Подтягиваем график сразу при запуске сервера (без спама в канал)
     await fetch_yasno_schedule(force_send=False)
 
 
