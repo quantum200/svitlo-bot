@@ -289,7 +289,9 @@ async def power_event(event: PowerEvent):
     cur = conn.cursor()
 
     if status == "off":
-        cur.execute("SELECT id, is_ecoflow FROM outages WHERE end_time IS NULL ORDER BY id DESC LIMIT 1")
+        cur.execute(
+            "SELECT id, start_time, is_ecoflow FROM outages WHERE end_time IS NULL ORDER BY id DESC LIMIT 1"
+        )
         active = cur.fetchone()
         if not active:
             msg_id = await send_tg(f"🔴 <b>Свет пропал</b> в {now.strftime('%H:%M')}")
@@ -298,6 +300,18 @@ async def power_event(event: PowerEvent):
                 (now_str, msg_id)
             )
             conn.commit()
+        else:
+            outage_id, start_str, is_ecoflow = active
+            if is_ecoflow == 1:
+                start_dt = datetime.fromisoformat(start_str)
+                cur.execute("UPDATE outages SET end_time = ? WHERE id = ?", (now_str, outage_id))
+                conn.commit()
+                total_mins = int((now - start_dt).total_seconds() // 60)
+                h, m = divmod(total_mins, 60)
+                await send_tg(
+                    f"🟢 <b>Свет дали</b> в {now.strftime('%H:%M')}\n"
+                    f"Не было: {h} ч {m:02d} мин"
+                )
 
     elif status == "on":
         cur.execute(
