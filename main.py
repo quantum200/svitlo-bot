@@ -19,6 +19,8 @@ DTEK_GROUP = os.getenv("DTEK_GROUP", "46.1").strip()
 YASNO_URL = "https://app.yasno.ua/api/blackout-service/public/shutdowns/regions/25/dsos/902/planned-outages"
 ALERTS_URL = "https://ubilling.net.ua/aerialalerts/"
 TZ = ZoneInfo("Europe/Kyiv")
+ALERTS_TOKEN = os.getenv("ALERTS_TOKEN", "")
+ALERTS_REGION_UID = os.getenv("ALERTS_REGION_UID", "31")
 
 app = FastAPI(title="Home Power Monitor Bot")
 scheduler = AsyncIOScheduler(timezone=TZ)
@@ -119,6 +121,19 @@ async def edit_tg(message_id: int, text: str):
 
 # === МОДУЛЬ 1: ТРЕВОГИ (ubilling.net.ua, без токена) ===
 async def fetch_kyiv_alert_state() -> bool | None:
+    if ALERTS_TOKEN:
+        url = f"https://api.alerts.in.ua/v1/iot/active_air_raid_alerts/{ALERTS_REGION_UID}.json"
+        headers = {"Authorization": f"Bearer {ALERTS_TOKEN}"}
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                resp = await client.get(url, headers=headers)
+                if resp.status_code == 200:
+                    status = resp.json()  # "A", "P" или "N"
+                    return status in ("A", "P")
+        except Exception as e:
+            print("[ALERTS.IN.UA ERROR]", e)
+
+    # Запасной вариант (ubilling.net.ua)
     try:
         async with httpx.AsyncClient(timeout=10) as client:
             resp = await client.get(ALERTS_URL)
@@ -126,7 +141,7 @@ async def fetch_kyiv_alert_state() -> bool | None:
                 return None
             data = resp.json()
     except Exception as e:
-        print("[ALERTS ERROR]", e)
+        print("[UBILLING ERROR]", e)
         return None
 
     states = data.get("states") or {}
