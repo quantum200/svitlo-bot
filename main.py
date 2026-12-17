@@ -14,6 +14,8 @@ load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 CHAT_ID = os.getenv("CHAT_ID", "")
 SECRET_KEY = os.getenv("SECRET_KEY", "my_secret_123")
+ESP_TOKEN = os.getenv("ESP_TOKEN", "k9mP4xQ7vL2nR8wZ")
+ESP_TIMEOUT_SECONDS = int(os.getenv("ESP_TIMEOUT_SECONDS", "60"))
 ECOFLOW_WINDOW_MINUTES = int(os.getenv("ECOFLOW_WINDOW_MINUTES", "5"))
 DTEK_GROUP = os.getenv("DTEK_GROUP", "46.1").strip()
 YASNO_URL = "https://app.yasno.ua/api/blackout-service/public/shutdowns/regions/25/dsos/902/planned-outages"
@@ -29,6 +31,8 @@ SCHEDULE_PATH = "schedule.json"
 
 # Состояние в памяти
 last_alert_status: str | None = None
+alert_start_time: datetime | None = None
+last_esp_ping: datetime | None = None
 sent_warnings: set[str] = set()
 sent_schedules: dict[str, str] = {}  # { "2026-12-12": "status|slots" }
 
@@ -119,7 +123,7 @@ async def edit_tg(message_id: int, text: str):
         })
 
 
-# === МОДУЛЬ 1: ТРЕВОГИ (ubilling.net.ua, без токена) ===
+# === МОДУЛЬ 1: ТРЕВОГИ (alerts.in.ua / ubilling.net.ua) ===
 async def fetch_kyiv_alert_state() -> bool | None:
     if ALERTS_TOKEN:
         url = f"https://api.alerts.in.ua/v1/iot/active_air_raid_alerts/{ALERTS_REGION_UID}.json"
@@ -151,8 +155,15 @@ async def fetch_kyiv_alert_state() -> bool | None:
     return bool(kyiv.get("alertnow", False))
 
 
+def _format_duration(total_mins: int) -> str:
+    h, m = divmod(max(total_mins, 0), 60)
+    if h > 0:
+        return f"{h} ч {m:02d} мин"
+    return f"{m} мин"
+
+
 async def check_air_raid_alert():
-    global last_alert_status
+    global last_alert_status, alert_start_time
     is_alert = await fetch_kyiv_alert_state()
     if is_alert is None:
         return
@@ -164,11 +175,19 @@ async def check_air_raid_alert():
         return
 
     if current != last_alert_status:
-        now_str = datetime.now(TZ).strftime("%H:%M")
+        now = datetime.now(TZ)
+        now_str = now.strftime("%H:%M")
         if current == "A":
+            alert_start_time = now
             await send_tg(f"🚨 <b>Воздушная тревога!</b> ({now_str})")
         else:
-            await send_tg(f"✅ <b>Отбой воздушной тревоги</b> ({now_str})")
+            if alert_start_time:
+                total_mins = int((now - alert_start_time).total_seconds() // 60)
+                dur_str = _format_duration(total_mins)
+                await send_tg(f"✅ <b>Отбой воздушной тревоги</b> ({now_str}, длилась {dur_str})")
+                alert_start_time = None
+            else:
+                await send_tg(f"✅ <b>Отбой воздушной тревоги</b> ({now_str})")
         last_alert_status = current
 
 
@@ -328,6 +347,64 @@ async def check_schedule_warning():
             )
 
 
+# === МОДУЛЬ 4: МОНИТОРИНГ СВЕТА ЧЕРЕЗ WEMOS D1 MINI (ESP8266) ===
+@app.post("/esp-ping")
+async def esp_ping(token: str):
+    global last_esp_ping
+    if token != ESP_TOKEN:
+        raise HTTPException(status_code=403, detail="Неверный token")
+
+    now = datetime.now(TZ)
+    last_esp_ping = now
+
+    # Если сейчас открыто отключение — значит свет вернулся
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT id, start_time FROM outages WHERE end_time IS NULL ORDER BY id DESC LIMIT 1"
+    )
+    active = cur.fetchone()
+    if active:
+        outage_id, start_str = active
+        start_dt = datetime.fromisoformat(start_str)
+        cur.execute("UPDATE outages SET end_time = ? WHERE id = ?", (now.isoformat(), outage_id))
+        conn.commit()
+        total_mins = int((now - start_dt).total_seconds() // 60)
+        h, m = divmod(total_mins, 60)
+        next_text = get_next_outage_text(now)
+        await send_tg(
+            f"🟢 <b>Свет дали</b> в {now.strftime('%H:%M')}\n"
+            f"Не было: {h} ч {m:02d} мин{next_text}"
+        )
+    conn.close()
+    return {"ok": True, "time": now.strftime("%H:%M:%S")}
+
+
+async def check_esp_timeout():
+    if last_esp_ping is None:
+        return  # Ещё не было ни одного пинга после запуска сервера
+
+    now = datetime.now(TZ)
+    elapsed = (now - last_esp_ping).total_seconds()
+    if elapsed < ESP_TIMEOUT_SECONDS:
+        return
+
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT id FROM outages WHERE end_time IS NULL ORDER BY id DESC LIMIT 1")
+    active = cur.fetchone()
+    if not active:
+        outage_start = last_esp_ping
+        expected_text = get_expected_power_on_text(outage_start)
+        msg_id = await send_tg(f"🔴 <b>Свет пропал</b> в {outage_start.strftime('%H:%M')}{expected_text}")
+        cur.execute(
+            "INSERT INTO outages (start_time, is_ecoflow, message_id) VALUES (?, 0, ?)",
+            (outage_start.isoformat(), msg_id)
+        )
+        conn.commit()
+    conn.close()
+
+
 # === ПРИЁМ СИГНАЛОВ ОТ IPHONE И РУЧНОЕ УПРАВЛЕНИЕ ===
 class PowerEvent(BaseModel):
     status: str  # "off" или "on"
@@ -345,6 +422,7 @@ async def healthcheck():
         "status": "running",
         "group": DTEK_GROUP,
         "time_kyiv": datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S"),
+        "last_esp_ping": last_esp_ping.strftime("%Y-%m-%d %H:%M:%S") if last_esp_ping else None,
         "alerts_source": "ubilling.net.ua",
         "schedule_slots": load_schedule()
     }
@@ -587,6 +665,7 @@ async def startup_event():
     scheduler.add_job(check_air_raid_alert, "interval", seconds=30)
     scheduler.add_job(check_schedule_warning, "interval", minutes=1)
     scheduler.add_job(fetch_yasno_schedule, "interval", minutes=15)
+    scheduler.add_job(check_esp_timeout, "interval", seconds=15)
     scheduler.start()
     await fetch_yasno_schedule(force_send=False)
 
