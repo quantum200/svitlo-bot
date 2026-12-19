@@ -1,5 +1,5 @@
 import json
-
+import re
 import os
 import sqlite3
 from datetime import datetime
@@ -48,6 +48,37 @@ last_esp_ping: datetime | None = None
 sent_warnings: set[str] = set()
 sent_schedules: dict[str, str] = {}  # { "2026-12-12": "status|slots" }
 
+
+async def fetch_kdvizh_threat() -> str | None:
+  try:
+    async with httpx.AsyncClient(timeout=10) as client:
+      resp = await client.get("https://t.me/s/k_dvizh")
+      if resp.status_code != 200:
+        return None
+      html = resp.text
+  except Exception as e:
+    print("[KDVIZH ERROR]", e)
+    return None
+
+  # Берём последние 5 постов канала
+  posts = re.findall(
+      r'<div class="tgme_widget_message_text[^>]*>(.*?)</div>',
+      html,
+      re.DOTALL,
+  )[-5:]
+
+  # Ищем с самого свежего поста назад
+  for raw in reversed(posts):
+    text = re.sub(r"<[^>]+>", " ", raw).lower()
+    if "балістик" in text:
+      return "🔴 Красный уровень — баллистика"
+    if "міг-31" in text or "кинджал" in text:
+      return "🔴 Красный уровень — МиГ-31К"
+    if "червона" in text or "ракетн" in text:
+      return "🔴 Красный уровень — ракетная угроза"
+    if "жовта" in text or "дронов" in text or "бпла" in text or "шахед" in text:
+      return "🟡 Жёлтый уровень — БпЛА"
+  return None
 
 # === БАЗА ДАННЫХ И ФАЙЛ ГРАФИКА ===
 def init_db():
@@ -213,10 +244,11 @@ async def check_air_raid_alert():
     now_str = now.strftime("%H:%M")
     if current_status == "AIR":
       alert_start_time = now
-      await send_tg(
-          f"🚨 <b>Воздушная тревога!</b> <i>({current_alert_info})</i>"
-          f" ({now_str})"
-      )
+      threat = await fetch_kdvizh_threat()
+      if threat:
+        await send_tg(f"🚨 <b>Воздушная тревога!</b> ({now_str})\n{threat}")
+      else:
+        await send_tg(f"🚨 <b>{current_alert_info}!</b> ({now_str})")
     else:
       if alert_start_time:
         total_mins = int((now - alert_start_time).total_seconds() // 60)
