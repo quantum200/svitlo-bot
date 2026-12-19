@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi import HTTPException
 from pydantic import BaseModel
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -30,6 +31,12 @@ ALERTS_TOKEN = os.getenv("ALERTS_TOKEN", "")
 ALERTS_REGION_UID = os.getenv("ALERTS_REGION_UID", "31")
 
 app = FastAPI(title="Home Power Monitor Bot")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["*"],
+)
 scheduler = AsyncIOScheduler(timezone=TZ)
 DB_PATH = "power.db"
 SCHEDULE_PATH = "schedule.json"
@@ -131,9 +138,17 @@ async def edit_tg(message_id: int, text: str):
 
 
 # === МОДУЛЬ 1: УРОКНИ ТРЕВОГИ (alerts.in.ua v3 / ubilling.net.ua) ===
+ALERT_TYPES_MAP = {
+    "air_raid": "Воздушная тревога",
+    "artillery_shelling": "Угроза артобстрела",
+    "urban_fights": "Уличные бои",
+    "chemical": "Химическая угроза",
+    "nuclear": "Ядерная угроза",
+}
+
 async def fetch_kyiv_alert_state() -> str | None:
   if ALERTS_TOKEN:
-    url = f"https://api.alerts.in.ua/v3/alerts/{ALERTS_REGION_UID}.json"
+    url = "https://api.alerts.in.ua/v1/alerts/active.json"
     headers = {"Authorization": f"Bearer {ALERTS_TOKEN}"}
     try:
       async with httpx.AsyncClient(timeout=10) as client:
@@ -141,10 +156,19 @@ async def fetch_kyiv_alert_state() -> str | None:
         if resp.status_code == 200:
           data = resp.json()
           alerts = data.get("alerts", [])
-          if not alerts:
+          kyiv_alerts = [
+              a for a in alerts
+              if str(a.get("location_uid")) == str(ALERTS_REGION_UID)
+          ]
+          if not kyiv_alerts:
             return None
-          details = [f"{a.get('type')} ({a.get('severity')})" for a in alerts]
+          details = [
+              ALERT_TYPES_MAP.get(a.get("alert_type"), a.get("alert_type", "Тревога"))
+              for a in kyiv_alerts
+          ]
           return ", ".join(details)
+        else:
+          print(f"[ALERTS.IN.UA HTTP {resp.status_code}]", resp.text[:200])
     except Exception as e:
       print("[ALERTS.IN.UA ERROR]", e)
 
@@ -163,7 +187,7 @@ async def fetch_kyiv_alert_state() -> str | None:
   kyiv = states.get("м. Київ") or states.get("Київ")
   if not isinstance(kyiv, dict):
     return None
-  return "AIR" if bool(kyiv.get("alertnow", False)) else None
+  return "Воздушная тревога" if bool(kyiv.get("alertnow", False)) else None
 
 
 def _format_duration(total_mins: int) -> str:
@@ -538,6 +562,93 @@ async def healthcheck():
       ),
       "alerts_source": "ubilling.net.ua",
       "schedule_slots": load_schedule(),
+  }
+
+def _get_schedule_summary(now: datetime) -> dict:
+  now_mins = now.hour * 60 + now.minute
+  today_slots = load_schedule(now.strftime("%Y-%m-%d"))
+
+  for slot in today_slots:
+    if "-" not in slot:
+      continue
+    start_s, end_s = [part.strip() for part in slot.split("-", 1)]
+    s_min = _hhmm_to_mins(start_s, is_end=False)
+    e_min = _hhmm_to_mins(end_s, is_end=True)
+    if s_min <= now_mins < e_min:
+      return {
+          "group": DTEK_GROUP,
+          "nextEvent": "power_on",
+          "nextEventTime": start_s,
+          "untilTime": end_s,
+      }
+    if s_min > now_mins:
+      return {
+          "group": DTEK_GROUP,
+          "nextEvent": "outage",
+          "nextEventTime": start_s,
+          "untilTime": end_s,
+      }
+
+  tomorrow_str = (now + timedelta(days=1)).strftime("%Y-%m-%d")
+  tomorrow_slots = load_schedule(tomorrow_str)
+  for slot in tomorrow_slots:
+    if "-" not in slot:
+      continue
+    start_s, end_s = [part.strip() for part in slot.split("-", 1)]
+    return {
+        "group": DTEK_GROUP,
+        "nextEvent": "outage",
+        "nextEventTime": start_s,
+        "untilTime": end_s,
+    }
+
+  return {
+      "group": DTEK_GROUP,
+      "nextEvent": "outage",
+      "nextEventTime": "—",
+      "untilTime": "—",
+  }
+
+
+@app.get("/api/status")
+async def get_dashboard_status():
+  now = datetime.now(TZ)
+
+  conn = sqlite3.connect(DB_PATH)
+  cur = conn.cursor()
+  cur.execute(
+      "SELECT start_time, is_ecoflow FROM outages WHERE end_time IS NULL"
+      " ORDER BY id DESC LIMIT 1"
+  )
+  active = cur.fetchone()
+  conn.close()
+
+  if active:
+    start_str, is_ecoflow = active
+    power_data = {
+        "source": "ecoflow" if is_ecoflow == 1 else "off",
+        "isOnline": False,
+        "since": start_str,
+    }
+  else:
+    power_data = {
+        "source": "grid",
+        "isOnline": True,
+        "since": last_esp_ping.isoformat() if last_esp_ping else None,
+    }
+
+  return {
+      "power": power_data,
+      "schedule": _get_schedule_summary(now),
+      "alert": {
+          "active": last_alert_status == "AIR",
+          "region": "Київ",
+          "updatedAt": (
+              alert_start_time.isoformat()
+              if alert_start_time
+              else now.isoformat()
+          ),
+      },
   }
 
 
