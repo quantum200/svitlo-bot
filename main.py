@@ -265,17 +265,17 @@ async def check_air_raid_alert():
 @app.get("/alert-test")
 async def test_air_raid_alert():
   is_alert = await fetch_kyiv_alert_state()
-  if is_alert is None:
-    return {
-        "ok": False,
-        "error": "Не удалось получить данные от ubilling.net.ua",
-    }
+  threat = await fetch_kdvizh_threat()
 
-  status_text = f"🚨 Сейчас в Киеве ТРЕВОГА: {is_alert}"
+  status_text = f"🚨 ТРЕВОГА ({is_alert})" if is_alert else "✅ Сейчас тихо"
+  threat_text = threat if threat else "в последних 5 постах @k_dvizh угроз нет"
+
   await send_tg(
-      f"🧪 <b>Проверка модуля тревог:</b>\nAPI работает. {status_text}."
+      f"🧪 <b>Проверка модуля тревог:</b>\n"
+      f"API: {status_text}\n"
+      f"@k_dvizh: {threat_text}"
   )
-  return {"ok": True, "kyiv_alert_now": is_alert}
+  return {"ok": True, "kyiv_alert_now": is_alert, "kdvizh_threat": threat}
 
 
 # === МОДУЛЬ 2: АВТО-ГРАФИКИ ДТЕК / YASNO (ГРУППА 46.1) ===
