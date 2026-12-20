@@ -2,7 +2,36 @@ import io
 import os
 from PIL import Image, ImageDraw, ImageFont
 from config import DTEK_GROUP
-from services.schedule import hhmm_to_mins
+
+UK_MONTHS = {
+    1: "січня",
+    2: "лютого",
+    3: "березня",
+    4: "квітня",
+    5: "травня",
+    6: "червня",
+    7: "липня",
+    8: "серпня",
+    9: "вересня",
+    10: "жовтня",
+    11: "листопада",
+    12: "грудня",
+}
+
+
+def format_uk_date(date_str: str) -> str:
+  try:
+    y, m, d = map(int, date_str[:10].split("-"))
+    return f"{d} {UK_MONTHS[m]} {y}"
+  except Exception:
+    return date_str
+
+
+def _hhmm_to_mins(t_str: str, is_end: bool = False) -> int:
+  h, m = map(int, t_str.strip().split(":"))
+  if is_end and h == 0 and m == 0:
+    return 24 * 60
+  return h * 60 + m
 
 
 def _get_font(size: int, bold: bool = False):
@@ -23,7 +52,9 @@ def _get_font(size: int, bold: bool = False):
   return ImageFont.load_default()
 
 
-def _draw_lightning(draw: ImageDraw.ImageDraw, cx: float, cy: float, scale: float = 1.0):
+def _draw_lightning(
+    draw: ImageDraw.ImageDraw, cx: float, cy: float, scale: float = 1.0
+):
   pts = [
       (cx + 2 * scale, cy - 11 * scale),
       (cx - 7 * scale, cy + 1 * scale),
@@ -43,8 +74,8 @@ def generate_schedule_image(
     if "-" not in slot:
       continue
     s_str, e_str = slot.split("-", 1)
-    s_idx = max(0, min(48, hhmm_to_mins(s_str, is_end=False) // 30))
-    e_idx = max(0, min(48, hhmm_to_mins(e_str, is_end=True) // 30))
+    s_idx = max(0, min(48, _hhmm_to_mins(s_str, is_end=False) // 30))
+    e_idx = max(0, min(48, _hhmm_to_mins(e_str, is_end=True) // 30))
     for i in range(s_idx, e_idx):
       half_hours[i] = True
 
@@ -65,8 +96,8 @@ def generate_schedule_image(
   font_hour = _get_font(16, bold=True)
   font_legend = _get_font(15, bold=False)
 
-  group_label = "Група" if lang == "uk" else "Группа"
-  header_text = f"{title}  •  {date_str}  •  {group_label} {DTEK_GROUP}"
+  display_date = format_uk_date(date_str)
+  header_text = f"{title}  •  {display_date}  •  Група {DTEK_GROUP}"
   draw.text((pad_x, 26), header_text, fill="#0F172A", font=font_title)
 
   grid_top = pad_top
@@ -120,15 +151,12 @@ def generate_schedule_image(
       _draw_lightning(draw, xm + cell_w / 4, cy, scale=0.75)
 
   ly = status_top + status_row_h + 18
-  on_text = "Світло є" if lang == "uk" else "Свет есть"
-  off_text = "Відключення" if lang == "uk" else "Отключение"
-
   draw.rectangle([pad_x, ly, pad_x + 20, ly + 20], fill="#FFFFFF", outline="#94A3B8")
-  draw.text((pad_x + 28, ly + 1), on_text, fill="#334155", font=font_legend)
+  draw.text((pad_x + 28, ly + 1), "Світло є", fill="#334155", font=font_legend)
 
   ox = pad_x + 150
   draw.rectangle([ox, ly, ox + 20, ly + 20], fill="#CBD5E1", outline="#94A3B8")
-  draw.text((ox + 28, ly + 1), off_text, fill="#334155", font=font_legend)
+  draw.text((ox + 28, ly + 1), "Відключення", fill="#334155", font=font_legend)
 
   buf = io.BytesIO()
   img.save(buf, format="PNG")

@@ -2,8 +2,8 @@ import sqlite3
 from datetime import datetime
 import state
 from config import DB_PATH, ESP_TIMEOUT_SECONDS, TZ
-from services.schedule import get_expected_power_on_text
-from services.telegram import send_tg
+from services.schedule import get_expected_power_on_text, get_expected_power_on_text_uk
+from services.telegram import send_dual_tg
 
 
 async def check_esp_timeout():
@@ -23,10 +23,11 @@ async def check_esp_timeout():
   active = cur.fetchone()
   if not active:
     outage_start = state.last_esp_ping
-    expected_text = get_expected_power_on_text(outage_start)
-    msg_id = await send_tg(
-        f"🔴 <b>Свет пропал</b> в"
-        f" {outage_start.strftime('%H:%M')}{expected_text}"
+    expected_ru = get_expected_power_on_text(outage_start)
+    expected_uk = get_expected_power_on_text_uk(outage_start)
+    msg_id = await send_dual_tg(
+        f"🔴 <b>Свет пропал</b> в {outage_start.strftime('%H:%M')}{expected_ru}",
+        f"🔴 <b>Світло зникло</b> о {outage_start.strftime('%H:%M')}{expected_uk}",
     )
     cur.execute(
         "INSERT INTO outages (start_time, is_ecoflow, message_id) VALUES (?, 0, ?)",

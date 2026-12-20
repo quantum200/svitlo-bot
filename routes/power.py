@@ -4,8 +4,13 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 import state
 from config import DB_PATH, ECOFLOW_WINDOW_MINUTES, ESP_TOKEN, SECRET_KEY, TZ
-from services.schedule import get_expected_power_on_text, get_next_outage_text
-from services.telegram import edit_tg, send_tg
+from services.schedule import (
+    get_expected_power_on_text,
+    get_expected_power_on_text_uk,
+    get_next_outage_text,
+    get_next_outage_text_uk,
+)
+from services.telegram import edit_tg, send_dual_tg, send_tg
 
 router = APIRouter()
 
@@ -60,10 +65,13 @@ async def esp_ping(token: str, boot: int = 0):
         conn.commit()
         total_mins = int((now - start_dt).total_seconds() // 60)
         h, m = divmod(total_mins, 60)
-        next_text = get_next_outage_text(now)
-        await send_tg(
+        next_ru = get_next_outage_text(now)
+        next_uk = get_next_outage_text_uk(now)
+        await send_dual_tg(
             f"🟢 <b>Свет дали</b> в {now.strftime('%H:%M')}\n"
-            f"Не было: {h} ч {m:02d} мин{next_text}"
+            f"Не было: {h} ч {m:02d} мин{next_ru}",
+            f"🟢 <b>Світло з'явилося</b> о {now.strftime('%H:%M')}\n"
+            f"Не було: {h} год {m:02d} хв{next_uk}",
         )
     elif is_ecoflow == 1 and boot == 1:
       cur.execute(
@@ -73,10 +81,13 @@ async def esp_ping(token: str, boot: int = 0):
       conn.commit()
       total_mins = int((now - start_dt).total_seconds() // 60)
       h, m = divmod(total_mins, 60)
-      next_text = get_next_outage_text(now)
-      await send_tg(
+      next_ru = get_next_outage_text(now)
+      next_uk = get_next_outage_text_uk(now)
+      await send_dual_tg(
           f"🟢 <b>Свет дали</b> в {now.strftime('%H:%M')}\n"
-          f"Не было: {h} ч {m:02d} мин{next_text}"
+          f"Не было: {h} ч {m:02d} мин{next_ru}",
+          f"🟢 <b>Світло з'явилося</b> о {now.strftime('%H:%M')}\n"
+          f"Не було: {h} год {m:02d} хв{next_uk}",
       )
   elif boot == 1 and had_previous_ping:
     expected_text = get_expected_power_on_text(now)
@@ -113,9 +124,11 @@ async def power_event(event: PowerEvent):
     )
     active = cur.fetchone()
     if not active:
-      expected_text = get_expected_power_on_text(now)
-      msg_id = await send_tg(
-          f"🔴 <b>Свет пропал</b> в {now.strftime('%H:%M')}{expected_text}"
+      expected_ru = get_expected_power_on_text(now)
+      expected_uk = get_expected_power_on_text_uk(now)
+      msg_id = await send_dual_tg(
+          f"🔴 <b>Свет пропал</b> в {now.strftime('%H:%M')}{expected_ru}",
+          f"🔴 <b>Світло зникло</b> о {now.strftime('%H:%M')}{expected_uk}",
       )
       cur.execute(
           "INSERT INTO outages (start_time, is_ecoflow, message_id) VALUES (?, 0, ?)",
@@ -133,10 +146,13 @@ async def power_event(event: PowerEvent):
         conn.commit()
         total_mins = int((now - start_dt).total_seconds() // 60)
         h, m = divmod(total_mins, 60)
-        next_text = get_next_outage_text(now)
-        await send_tg(
+        next_ru = get_next_outage_text(now)
+        next_uk = get_next_outage_text_uk(now)
+        await send_dual_tg(
             f"🟢 <b>Свет дали</b> в {now.strftime('%H:%M')}\n"
-            f"Не было: {h} ч {m:02d} мин{next_text}"
+            f"Не было: {h} ч {m:02d} мин{next_ru}",
+            f"🟢 <b>Світло з'явилося</b> о {now.strftime('%H:%M')}\n"
+            f"Не було: {h} год {m:02d} хв{next_uk}",
         )
 
   elif status == "on":
@@ -172,10 +188,13 @@ async def power_event(event: PowerEvent):
         conn.commit()
         total_mins = int((now - start_dt).total_seconds() // 60)
         h, m = divmod(total_mins, 60)
-        next_text = get_next_outage_text(now)
-        await send_tg(
+        next_ru = get_next_outage_text(now)
+        next_uk = get_next_outage_text_uk(now)
+        await send_dual_tg(
             f"🟢 <b>Свет дали</b> в {now.strftime('%H:%M')}\n"
-            f"Не было: {h} ч {m:02d} мин{next_text}"
+            f"Не было: {h} ч {m:02d} мин{next_ru}",
+            f"🟢 <b>Світло з'явилося</b> о {now.strftime('%H:%M')}\n"
+            f"Не було: {h} год {m:02d} хв{next_uk}",
         )
 
   conn.close()
@@ -204,11 +223,14 @@ async def force_on(secret: str):
     conn.commit()
     total_mins = int((now - start_dt).total_seconds() // 60)
     h, m = divmod(total_mins, 60)
-    next_text = get_next_outage_text(now)
-    await send_tg(
+    next_ru = get_next_outage_text(now)
+    next_uk = get_next_outage_text_uk(now)
+    await send_dual_tg(
         f"🟢 <b>Свет дали</b> в {now.strftime('%H:%M')}"
         " (подтверждено вручную)\n"
-        f"Не было: {h} ч {m:02d} мин{next_text}"
+        f"Не было: {h} ч {m:02d} мин{next_ru}",
+        f"🟢 <b>Світло з'явилося</b> о {now.strftime('%H:%M')}\n"
+        f"Не було: {h} год {m:02d} хв{next_uk}",
     )
   conn.close()
   return {"ok": True}
