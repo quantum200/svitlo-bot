@@ -6,6 +6,7 @@ load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 CHAT_ID = os.getenv("CHAT_ID", "")
+HOUSE_CHAT_ID = os.getenv("HOUSE_CHAT_ID", "")
 SECRET_KEY = os.getenv("SECRET_KEY", "my_secret_123")
 ESP_TOKEN = os.getenv("ESP_TOKEN", "k9mP4xQ7vL2nR8wZ")
 ESP_TIMEOUT_SECONDS = int(os.getenv("ESP_TIMEOUT_SECONDS", "60"))
