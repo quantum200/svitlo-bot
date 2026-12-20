@@ -1,10 +1,8 @@
-from datetime import datetime
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
-from config import CHAT_ID, SECRET_KEY, TZ
-from services.schedule import fetch_yasno_schedule
-from services.schedule_image import generate_schedule_image
-from services.telegram import send_tg_photo
+from datetime import datetime, timedelta
+import httpx
+import state
+from config import DTEK_GROUP, TZ, YASNO_URL
+from services.telegram import send_tg
 from storage import load_schedule, save_schedule
 
 
