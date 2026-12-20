@@ -4,3 +4,4 @@ httpx
 apscheduler
 python-dotenv
 tzdata
+pillow
