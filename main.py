@@ -529,10 +529,7 @@ async def esp_ping(token: str, boot: int = 0):
         f" EcoFlow){expected_text}"
     )
     cur.execute(
-        (
-            "INSERT INTO outages (start_time, is_ecoflow, message_id) VALUES (?,",
-            " 1, ?)",
-        ),
+        "INSERT INTO outages (start_time, is_ecoflow, message_id) VALUES (?, 1, ?)",
         (now.isoformat(), msg_id),
     )
     conn.commit()
