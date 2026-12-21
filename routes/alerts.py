@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 from services.alerts import fetch_kdvizh_threat, fetch_kyiv_alert_state
-from services.stats import send_daily_report, send_weekly_report
+from services.stats import send_daily_report
 from services.telegram import send_tg
 
 router = APIRouter()
@@ -25,10 +25,4 @@ async def test_air_raid_alert():
 @router.get("/stats-day")
 async def trigger_daily_stats():
   await send_daily_report()
-  return {"sent": True}
-
-
-@router.get("/stats")
-async def trigger_stats():
-  await send_weekly_report()
   return {"sent": True}

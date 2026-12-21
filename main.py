@@ -9,7 +9,7 @@ from routes.system import router as system_router
 from services.alerts import check_air_raid_alert
 from services.power import check_esp_timeout
 from services.schedule import check_schedule_warning, fetch_yasno_schedule
-from services.stats import send_daily_report, send_weekly_report
+from services.stats import send_daily_report
 from storage import init_db, init_schedule
 
 app = FastAPI(title="Home Power Monitor Bot")
@@ -32,9 +32,6 @@ async def startup_event():
   init_db()
   init_schedule()
   scheduler.add_job(send_daily_report, "cron", hour=23, minute=58)
-  scheduler.add_job(
-      send_weekly_report, "cron", day_of_week="sun", hour=23, minute=59
-  )
   scheduler.add_job(check_air_raid_alert, "interval", seconds=30)
   scheduler.add_job(check_schedule_warning, "interval", minutes=1)
   scheduler.add_job(fetch_yasno_schedule, "interval", minutes=15)

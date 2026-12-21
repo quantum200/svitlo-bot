@@ -4,6 +4,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 import state
 from config import DB_PATH, ECOFLOW_WINDOW_MINUTES, ESP_TOKEN, SECRET_KEY, TZ
+from services.power import get_power_on_duration_texts
 from services.schedule import (
     get_expected_power_on_text,
     get_expected_power_on_text_uk,
@@ -48,10 +49,11 @@ async def esp_ping(token: str, boot: int = 0):
             "UPDATE outages SET is_ecoflow = 1 WHERE id = ?", (outage_id,)
         )
         conn.commit()
+        was_on_ru, _ = get_power_on_duration_texts(cur, start_dt)
         expected_text = get_expected_power_on_text(start_dt)
         updated_text = (
             f"🔴 <b>Свет пропал</b> в {start_dt.strftime('%H:%M')} (питание от"
-            f" EcoFlow){expected_text}"
+            f" EcoFlow){was_on_ru}{expected_text}"
         )
         if msg_id:
           await edit_tg(msg_id, updated_text)
@@ -90,10 +92,11 @@ async def esp_ping(token: str, boot: int = 0):
           f"Не було: {h} год {m:02d} хв{next_uk}",
       )
   elif boot == 1 and had_previous_ping:
+    was_on_ru, _ = get_power_on_duration_texts(cur, now)
     expected_text = get_expected_power_on_text(now)
     msg_id = await send_tg(
         f"🔴 <b>Свет пропал</b> в {now.strftime('%H:%M')} (питание от"
-        f" EcoFlow){expected_text}"
+        f" EcoFlow){was_on_ru}{expected_text}"
     )
     cur.execute(
         "INSERT INTO outages (start_time, is_ecoflow, message_id) VALUES (?, 1, ?)",
@@ -124,11 +127,14 @@ async def power_event(event: PowerEvent):
     )
     active = cur.fetchone()
     if not active:
+      was_on_ru, was_on_uk = get_power_on_duration_texts(cur, now)
       expected_ru = get_expected_power_on_text(now)
       expected_uk = get_expected_power_on_text_uk(now)
       msg_id = await send_dual_tg(
-          f"🔴 <b>Свет пропал</b> в {now.strftime('%H:%M')}{expected_ru}",
-          f"🔴 <b>Світло зникло</b> о {now.strftime('%H:%M')}{expected_uk}",
+          f"🔴 <b>Свет пропал</b> в {now.strftime('%H:%M')}"
+          f"{was_on_ru}{expected_ru}",
+          f"🔴 <b>Світло зникло</b> о {now.strftime('%H:%M')}"
+          f"{was_on_uk}{expected_uk}",
       )
       cur.execute(
           "INSERT INTO outages (start_time, is_ecoflow, message_id) VALUES (?, 0, ?)",
@@ -171,10 +177,11 @@ async def power_event(event: PowerEvent):
             "UPDATE outages SET is_ecoflow = 1 WHERE id = ?", (outage_id,)
         )
         conn.commit()
+        was_on_ru, _ = get_power_on_duration_texts(cur, start_dt)
         expected_text = get_expected_power_on_text(start_dt)
         updated_text = (
             f"🔴 <b>Свет пропал</b> в {start_dt.strftime('%H:%M')} (питание от"
-            f" EcoFlow){expected_text}"
+            f" EcoFlow){was_on_ru}{expected_text}"
         )
         if msg_id:
           await edit_tg(msg_id, updated_text)
