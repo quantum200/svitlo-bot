@@ -149,3 +149,57 @@ async def set_daily_minutes(secret: str, minutes: int):
         "minutes": saved,
         "formatted": f"{h} ч {m:02d} мин",
     }
+
+@router.get("/set-outage-start")
+async def set_outage_start(secret: str, time: str, date: str | None = None):
+    if secret != SECRET_KEY:
+        raise HTTPException(status_code=403, detail="Неверный secret")
+
+    now = datetime.now(TZ)
+    try:
+        h, m = map(int, time.strip().split(":"))
+        if not (0 <= h <= 23 and 0 <= m <= 59):
+            raise ValueError
+        if date:
+            y, mo, d = map(int, date.strip().split("-"))
+            start_dt = now.replace(
+                year=y, month=mo, day=d, hour=h, minute=m, second=0, microsecond=0
+            )
+        else:
+            start_dt = now.replace(hour=h, minute=m, second=0, microsecond=0)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="Формат: time=HH:MM (и опционально date=YYYY-MM-DD)",
+        )
+
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT id FROM outages WHERE end_time IS NULL"
+            " ORDER BY id DESC LIMIT 1"
+        )
+        active = cur.fetchone()
+        if active:
+            cur.execute(
+                "UPDATE outages SET start_time = ? WHERE id = ?",
+                (start_dt.isoformat(), active[0]),
+            )
+            action = "updated"
+        else:
+            cur.execute(
+                "INSERT INTO outages (start_time, is_ecoflow, message_id)"
+                " VALUES (?, 0, NULL)",
+                (start_dt.isoformat(),),
+            )
+            action = "inserted"
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {
+        "ok": True,
+        "action": action,
+        "start_time": start_dt.isoformat(),
+    }
