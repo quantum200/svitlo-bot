@@ -5,6 +5,17 @@ from services.schedule import hhmm_to_mins
 from services.telegram import send_dual_tg
 from storage import load_schedule
 
+_manual_daily_minutes: dict[str, int] = {}
+
+
+def set_manual_daily_minutes(minutes: int | None) -> tuple[str, int | None]:
+  today_key = datetime.now(TZ).strftime("%Y-%m-%d")
+  if minutes is None or minutes < 0:
+    _manual_daily_minutes.pop(today_key, None)
+    return today_key, None
+  _manual_daily_minutes[today_key] = minutes
+  return today_key, minutes
+
 
 def _calc_scheduled_minutes(slots: list[str]) -> int:
   total = 0
@@ -21,30 +32,36 @@ def _calc_scheduled_minutes(slots: list[str]) -> int:
 
 def _get_daily_stats_data():
   now = datetime.now(TZ)
-  day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-  total_sec = 0
+  today_key = now.strftime("%Y-%m-%d")
 
-  conn = sqlite3.connect(DB_PATH)
-  cur = conn.cursor()
-  cur.execute("SELECT start_time, end_time FROM outages")
-  rows = cur.fetchall()
-  conn.close()
+  if today_key in _manual_daily_minutes:
+    h, m = divmod(_manual_daily_minutes[today_key], 60)
+    s = 0
+  else:
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    total_sec = 0
 
-  for start_str, end_str in rows:
-    start = datetime.fromisoformat(start_str)
-    end = datetime.fromisoformat(end_str) if end_str else now
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT start_time, end_time FROM outages")
+    rows = cur.fetchall()
+    conn.close()
 
-    if end <= day_start:
-      continue
-    if start < day_start:
-      start = day_start
+    for start_str, end_str in rows:
+      start = datetime.fromisoformat(start_str)
+      end = datetime.fromisoformat(end_str) if end_str else now
 
-    total_sec += int((end - start).total_seconds())
+      if end <= day_start:
+        continue
+      if start < day_start:
+        start = day_start
 
-  h, rem = divmod(total_sec, 3600)
-  m, s = divmod(rem, 60)
+      total_sec += int((end - start).total_seconds())
 
-  sched_mins = _calc_scheduled_minutes(load_schedule(now.strftime("%Y-%m-%d")))
+    h, rem = divmod(total_sec, 3600)
+    m, s = divmod(rem, 60)
+
+  sched_mins = _calc_scheduled_minutes(load_schedule(today_key))
   sh, sm = divmod(sched_mins, 60)
   return now.strftime("%d.%m.%Y"), h, m, s, sh, sm
 

@@ -34,7 +34,7 @@ async def startup_event():
   scheduler.add_job(send_daily_report, "cron", hour=23, minute=58)
   scheduler.add_job(check_air_raid_alert, "interval", seconds=30)
   scheduler.add_job(check_schedule_warning, "interval", minutes=1)
-  scheduler.add_job(fetch_yasno_schedule, "interval", minutes=15)
+  sscheduler.add_job(fetch_yasno_schedule, "interval", minutes=5)
   scheduler.add_job(check_esp_timeout, "interval", seconds=15)
   scheduler.start()
   await fetch_yasno_schedule(force_send=False)

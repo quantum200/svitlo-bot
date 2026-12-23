@@ -1,10 +1,15 @@
+import sqlite3
 from datetime import datetime, timedelta
 import httpx
 import state
-from config import DTEK_GROUP, HOUSE_CHAT_ID, TZ, YASNO_URL
+from config import DB_PATH, DTEK_GROUP, HOUSE_CHAT_ID, TZ
 from services.schedule_image import format_uk_date, generate_schedule_image
 from services.telegram import send_dual_tg, send_tg, send_tg_photo
 from storage import load_schedule, save_schedule
+
+DTEK_JSON_URL = (
+    "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data/kyiv.json"
+)
 
 
 def mins_to_hhmm(val) -> str:
@@ -22,14 +27,47 @@ def hhmm_to_mins(t_str: str, is_end: bool = False) -> int:
   return h * 60 + m
 
 
-def _extract_definite_slots(day_data: dict) -> list[str]:
-  slots = []
-  for item in day_data.get("slots", []):
-    if str(item.get("type", "")).lower() == "definite":
-      start = mins_to_hhmm(item["start"])
-      end = mins_to_hhmm(item["end"])
-      slots.append(f"{start}-{end}")
-  return slots
+def _extract_dtek_slots(hours_map: dict) -> list[str]:
+  intervals: list[tuple[int, int]] = []
+  for hour_idx in range(1, 25):
+    val = str(hours_map.get(str(hour_idx), "")).lower().strip()
+    start_min = (hour_idx - 1) * 60
+    if val == "no":
+      intervals.append((start_min, start_min + 60))
+    elif val == "first":
+      intervals.append((start_min, start_min + 30))
+    elif val == "second":
+      intervals.append((start_min + 30, start_min + 60))
+
+  if not intervals:
+    return []
+
+  merged: list[list[int]] = [[intervals[0][0], intervals[0][1]]]
+  for s, e in intervals[1:]:
+    if s == merged[-1][1]:
+      merged[-1][1] = e
+    else:
+      merged.append([s, e])
+
+  return [f"{mins_to_hhmm(s)}-{mins_to_hhmm(e)}" for s, e in merged]
+
+
+def _is_emergency_attention(data: dict) -> bool:
+  attention = data.get("attention")
+  text = (
+      str(attention.get("text") or "")
+      if isinstance(attention, dict)
+      else str(attention or "")
+  ).lower()
+  if not text:
+    return False
+  has_emergency = "екстрен" in text or "аварійн" in text
+  schedules_off = "не діють" in text
+  return has_emergency and schedules_off
+
+
+def _is_emergency_date(date_str: str) -> bool:
+  return state.sent_schedules.get(date_str, "").startswith("EmergencyShutdowns")
 
 
 def _format_schedule_msg(
@@ -81,6 +119,8 @@ async def _send_house_schedule(
 def get_expected_power_on_text(now: datetime) -> str:
   now_mins = now.hour * 60 + now.minute
   date_str = now.strftime("%Y-%m-%d")
+  if _is_emergency_date(date_str):
+    return "\n<i>(Экстренные отключения)</i>"
   for slot in load_schedule(date_str):
     if "-" not in slot:
       continue
@@ -95,6 +135,8 @@ def get_expected_power_on_text(now: datetime) -> str:
 def get_expected_power_on_text_uk(now: datetime) -> str:
   now_mins = now.hour * 60 + now.minute
   date_str = now.strftime("%Y-%m-%d")
+  if _is_emergency_date(date_str):
+    return "\n<i>(Екстрені відключення)</i>"
   for slot in load_schedule(date_str):
     if "-" not in slot:
       continue
@@ -109,6 +151,8 @@ def get_expected_power_on_text_uk(now: datetime) -> str:
 def get_next_outage_text(now: datetime) -> str:
   now_mins = now.hour * 60 + now.minute
   date_str = now.strftime("%Y-%m-%d")
+  if _is_emergency_date(date_str):
+    return "\nСейчас действуют экстренные отключения"
   for slot in load_schedule(date_str):
     if "-" not in slot:
       continue
@@ -125,6 +169,8 @@ def get_next_outage_text(now: datetime) -> str:
 def get_next_outage_text_uk(now: datetime) -> str:
   now_mins = now.hour * 60 + now.minute
   date_str = now.strftime("%Y-%m-%d")
+  if _is_emergency_date(date_str):
+    return "\nЗараз діють екстрені відключення"
   for slot in load_schedule(date_str):
     if "-" not in slot:
       continue
@@ -187,68 +233,89 @@ def get_schedule_summary(now: datetime) -> dict:
 async def fetch_yasno_schedule(force_send: bool = False) -> dict:
   try:
     async with httpx.AsyncClient(timeout=15) as client:
-      resp = await client.get(YASNO_URL)
+      resp = await client.get(
+          DTEK_JSON_URL, headers={"Cache-Control": "no-cache"}
+      )
       if resp.status_code != 200:
         return {"ok": False, "error": f"HTTP {resp.status_code}"}
       data = resp.json()
   except Exception as e:
-    print("[YASNO ERROR]", e)
+    print("[DTEK JSON ERROR]", e)
     return {"ok": False, "error": str(e)}
 
-  group_data = data.get(DTEK_GROUP)
-  if not group_data:
-    return {
-        "ok": False,
-        "error": f"Группа {DTEK_GROUP} не найдена в ответе API",
-    }
+  fact_data = (data.get("fact") or {}).get("data") or {}
+  by_date: dict[str, dict] = {}
+  for ts_str, groups in fact_data.items():
+    try:
+      dt_str = datetime.fromtimestamp(int(ts_str), TZ).strftime("%Y-%m-%d")
+      if isinstance(groups, dict):
+        by_date[dt_str] = groups
+    except (ValueError, TypeError):
+      continue
 
-  today_obj = group_data.get("today") or {}
-  tomorrow_obj = group_data.get("tomorrow") or {}
+  now = datetime.now(TZ)
+  today_date = now.strftime("%Y-%m-%d")
+  tomorrow_date = (now + timedelta(days=1)).strftime("%Y-%m-%d")
+  group_key = f"GPV{DTEK_GROUP}"
 
-  today_slots = _extract_definite_slots(today_obj)
-  today_status = today_obj.get("status", "")
-  today_date = str(
-      today_obj.get("date", datetime.now(TZ).strftime("%Y-%m-%d"))
-  )[:10]
+  is_emergency = _is_emergency_attention(data)
+  today_groups = by_date.get(today_date) or {}
+  today_hours = today_groups.get(group_key) or today_groups.get(DTEK_GROUP)
 
-  if today_status != "EmergencyShutdowns":
+  today_status = ""
+  today_slots: list[str] = []
+
+  if is_emergency:
+    today_status = "EmergencyShutdowns"
+    today_slots = []
+    save_schedule([], today_date)
+  elif today_hours:
+    today_status = "ScheduleApplies"
+    today_slots = _extract_dtek_slots(today_hours)
     save_schedule(today_slots, today_date)
 
-  today_val = f"{today_status}|{','.join(today_slots)}"
-  if force_send:
-    await send_tg(
-        _format_schedule_msg(
-            "График на сегодня", today_date, today_status, today_slots
-        )
-    )
-    await _send_house_schedule(
-        "Графік на сьогодні", today_date, today_status, today_slots
-    )
-  elif (
-      today_date in state.sent_schedules
-      and state.sent_schedules[today_date] != today_val
-  ):
-    await send_tg(
-        _format_schedule_msg(
-            "Обновился график на сегодня", today_date, today_status, today_slots
-        )
-    )
-    await _send_house_schedule(
-        "Оновився графік на сьогодні", today_date, today_status, today_slots
-    )
-  state.sent_schedules[today_date] = today_val
+  if today_status:
+    today_val = f"{today_status}|{','.join(today_slots)}"
+    if force_send:
+      await send_tg(
+          _format_schedule_msg(
+              "График на сегодня", today_date, today_status, today_slots
+          )
+      )
+      await _send_house_schedule(
+          "Графік на сьогодні", today_date, today_status, today_slots
+      )
+    elif (
+        today_date in state.sent_schedules
+        and state.sent_schedules[today_date] != today_val
+    ):
+      await send_tg(
+          _format_schedule_msg(
+              "Обновился график на сегодня",
+              today_date,
+              today_status,
+              today_slots,
+          )
+      )
+      await _send_house_schedule(
+          "Оновився графік на сьогодні",
+          today_date,
+          today_status,
+          today_slots,
+      )
+    state.sent_schedules[today_date] = today_val
 
-  tomorrow_status = tomorrow_obj.get("status", "")
-  tomorrow_slots = _extract_definite_slots(tomorrow_obj)
-  tomorrow_date = str(tomorrow_obj.get("date", ""))[:10]
+  tomorrow_groups = by_date.get(tomorrow_date) or {}
+  tomorrow_hours = tomorrow_groups.get(group_key) or tomorrow_groups.get(
+      DTEK_GROUP
+  )
+  tomorrow_status = ""
+  tomorrow_slots: list[str] = []
 
-  if (
-      tomorrow_status
-      and tomorrow_status != "WaitingForSchedule"
-      and tomorrow_date
-  ):
-    if tomorrow_status != "EmergencyShutdowns":
-      save_schedule(tomorrow_slots, tomorrow_date)
+  if tomorrow_hours:
+    tomorrow_status = "ScheduleApplies"
+    tomorrow_slots = _extract_dtek_slots(tomorrow_hours)
+    save_schedule(tomorrow_slots, tomorrow_date)
 
     tomorrow_val = f"{tomorrow_status}|{','.join(tomorrow_slots)}"
     is_new = tomorrow_date not in state.sent_schedules
@@ -286,6 +353,16 @@ async def fetch_yasno_schedule(force_send: bool = False) -> dict:
 
 
 async def check_schedule_warning():
+  conn = sqlite3.connect(DB_PATH)
+  cur = conn.cursor()
+  cur.execute(
+      "SELECT id FROM outages WHERE end_time IS NULL ORDER BY id DESC LIMIT 1"
+  )
+  is_power_off = cur.fetchone() is not None
+  conn.close()
+  if is_power_off:
+    return
+
   now = datetime.now(TZ)
   target_dt = now + timedelta(minutes=15)
   target_time = target_dt.strftime("%H:%M")
