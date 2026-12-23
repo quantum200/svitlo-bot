@@ -7,7 +7,6 @@ from services.schedule import (
     get_expected_power_on_text_uk,
 )
 from services.telegram import send_dual_tg
-from services.stats import set_manual_daily_minutes
 
 
 def get_power_on_duration_texts(cur, now: datetime) -> tuple[str, str]:
@@ -58,18 +57,3 @@ async def check_esp_timeout():
     )
     conn.commit()
   conn.close()
-
-  @router.get("/set-daily-minutes")
-  async def set_daily_minutes(secret: str, minutes: int):
-      if secret != SECRET_KEY:
-          raise HTTPException(status_code=403, detail="Неверный secret")
-      date_key, saved = set_manual_daily_minutes(minutes)
-      if saved is None:
-          return {"ok": True, "date": date_key, "mode": "auto"}
-      h, m = divmod(saved, 60)
-      return {
-          "ok": True,
-          "date": date_key,
-          "minutes": saved,
-          "formatted": f"{h} ч {m:02d} мин",
-      }
