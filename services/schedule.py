@@ -84,9 +84,17 @@ def _format_schedule_msg(
         f"📅 <b>{title}</b> ({date_str})\nГруппа <b>{DTEK_GROUP}</b> (ДТЕК Киев)\n"
     )
     if status == "EmergencyShutdowns":
+        if not slots:
+            return (
+                header
+                + "\n⚠️ <b>Экстренные отключения!</b> Графики временно не действуют."
+            )
+        lines = [f"• {s.replace('-', ' – ')}" for s in slots]
         return (
             header
-            + "\n⚠️ <b>Экстренные отключения!</b> Графики временно не действуют."
+            + "\n⚠️ <b>Действуют экстренные отключения</b> — график может не соблюдаться.\n"
+            + "\n<b>Ориентировочные отключения:</b>\n"
+            + "\n".join(lines)
         )
     if not slots:
         return header + "\n✅ Плановых отключений не ожидается."
@@ -100,9 +108,17 @@ def _format_schedule_caption_uk(
     uk_date = format_uk_date(date_str)
     header = f"📅 <b>{title}</b> ({uk_date})\nГрупа <b>{DTEK_GROUP}</b> (ДТЕК Київ)\n"
     if status == "EmergencyShutdowns":
+        if not slots:
+            return (
+                header
+                + "\n⚠️ <b>Екстрені відключення!</b> Графіки тимчасово не діють."
+            )
+        lines = [f"• {s.replace('-', ' – ')}" for s in slots]
         return (
             header
-            + "\n⚠️ <b>Екстрені відключення!</b> Графіки тимчасово не діють."
+            + "\n⚠️ <b>Діють екстрені відключення</b> — графік може не дотримуватися.\n"
+            + "\n<b>Орієнтовні відключення:</b>\n"
+            + "\n".join(lines)
         )
     if not slots:
         return header + "\n✅ Планових відключень не очікується."
@@ -128,28 +144,37 @@ async def _fetch_dtek_image() -> bytes | None:
     return None
 
 
-async def _send_house_schedule(
-    title_uk: str, date_str: str, status: str, slots: list[str]
+async def _send_schedule_both(
+    title_ru: str, title_uk: str, date_str: str, status: str, slots: list[str]
 ):
-    if not HOUSE_CHAT_ID:
-        return
-    caption = _format_schedule_caption_uk(title_uk, date_str, status, slots)
-    if status == "EmergencyShutdowns":
-        await send_tg(caption, chat_id=HOUSE_CHAT_ID)
+    ru_text = _format_schedule_msg(title_ru, date_str, status, slots)
+    uk_text = (
+        _format_schedule_caption_uk(title_uk, date_str, status, slots)
+        if HOUSE_CHAT_ID
+        else ""
+    )
+
+    if status == "EmergencyShutdowns" and not slots:
+        await send_tg(ru_text)
+        if HOUSE_CHAT_ID:
+            await send_tg(uk_text, chat_id=HOUSE_CHAT_ID)
         return
 
     img_bytes = await _fetch_dtek_image()
     if img_bytes:
-        await send_tg_photo(img_bytes, caption, chat_id=HOUSE_CHAT_ID)
+        await send_tg_photo(img_bytes, ru_text)
+        if HOUSE_CHAT_ID:
+            await send_tg_photo(img_bytes, uk_text, chat_id=HOUSE_CHAT_ID)
     else:
-        await send_tg(caption, chat_id=HOUSE_CHAT_ID)
+        await send_tg(ru_text)
+        if HOUSE_CHAT_ID:
+            await send_tg(uk_text, chat_id=HOUSE_CHAT_ID)
 
 
 def get_expected_power_on_text(now: datetime) -> str:
     now_mins = now.hour * 60 + now.minute
     date_str = now.strftime("%Y-%m-%d")
-    if _is_emergency_date(date_str):
-        return "\n<i>(Экстренные отключения)</i>"
+    is_emergency = _is_emergency_date(date_str)
     for slot in load_schedule(date_str):
         if "-" not in slot:
             continue
@@ -157,15 +182,21 @@ def get_expected_power_on_text(now: datetime) -> str:
         s_min = hhmm_to_mins(start_s, is_end=False)
         e_min = hhmm_to_mins(end_s, is_end=True)
         if (s_min - 20) <= now_mins < e_min:
+            if is_emergency:
+                return (
+                    f"\nОриентировочно по графику должны дать в <b>{end_s.strip()}</b>\n"
+                    "<i>(Экстренные отключения — график может не соблюдаться)</i>"
+                )
             return f"\nПо графику должны дать в <b>{end_s.strip()}</b>"
+    if is_emergency:
+        return "\n<i>(Экстренные отключения)</i>"
     return "\n<i>(Вне графика)</i>"
 
 
 def get_expected_power_on_text_uk(now: datetime) -> str:
     now_mins = now.hour * 60 + now.minute
     date_str = now.strftime("%Y-%m-%d")
-    if _is_emergency_date(date_str):
-        return "\n<i>(Екстрені відключення)</i>"
+    is_emergency = _is_emergency_date(date_str)
     for slot in load_schedule(date_str):
         if "-" not in slot:
             continue
@@ -173,43 +204,64 @@ def get_expected_power_on_text_uk(now: datetime) -> str:
         s_min = hhmm_to_mins(start_s, is_end=False)
         e_min = hhmm_to_mins(end_s, is_end=True)
         if (s_min - 20) <= now_mins < e_min:
+            if is_emergency:
+                return (
+                    f"\nОрієнтовно за графіком мають увімкнути о <b>{end_s.strip()}</b>\n"
+                    "<i>(Екстрені відключення — графік може не дотримуватися)</i>"
+                )
             return f"\nЗа графіком мають увімкнути о <b>{end_s.strip()}</b>"
+    if is_emergency:
+        return "\n<i>(Екстрені відключення)</i>"
     return "\n<i>(Поза графіком)</i>"
 
 
 def get_next_outage_text(now: datetime) -> str:
     now_mins = now.hour * 60 + now.minute
     date_str = now.strftime("%Y-%m-%d")
-    if _is_emergency_date(date_str):
-        return "\nСейчас действуют экстренные отключения"
+    is_emergency = _is_emergency_date(date_str)
     for slot in load_schedule(date_str):
         if "-" not in slot:
             continue
         start_s, end_s = slot.split("-", 1)
         s_min = hhmm_to_mins(start_s, is_end=False)
         if s_min > now_mins:
+            if is_emergency:
+                return (
+                    f"\nОриентировочно следующее отключение: <b>{start_s.strip()} –"
+                    f" {end_s.strip()}</b>\n"
+                    "<i>(Экстренные отключения — график может не соблюдаться)</i>"
+                )
             return (
                 f"\nСледующее отключение по графику: <b>{start_s.strip()} –"
                 f" {end_s.strip()}</b>"
             )
+    if is_emergency:
+        return "\nСейчас действуют экстренные отключения"
     return "\nСегодня плановых отключений больше нет"
 
 
 def get_next_outage_text_uk(now: datetime) -> str:
     now_mins = now.hour * 60 + now.minute
     date_str = now.strftime("%Y-%m-%d")
-    if _is_emergency_date(date_str):
-        return "\nЗараз діють екстрені відключення"
+    is_emergency = _is_emergency_date(date_str)
     for slot in load_schedule(date_str):
         if "-" not in slot:
             continue
         start_s, end_s = slot.split("-", 1)
         s_min = hhmm_to_mins(start_s, is_end=False)
         if s_min > now_mins:
+            if is_emergency:
+                return (
+                    f"\nОрієнтовно наступне відключення: <b>{start_s.strip()} –"
+                    f" {end_s.strip()}</b>\n"
+                    "<i>(Екстрені відключення — графік може не дотримуватися)</i>"
+                )
             return (
                 f"\nНаступне відключення за графіком: <b>{start_s.strip()} –"
                 f" {end_s.strip()}</b>"
             )
+    if is_emergency:
+        return "\nЗараз діють екстрені відключення"
     return "\nСьогодні планових відключень більше немає"
 
 
@@ -292,41 +344,31 @@ async def fetch_yasno_schedule(force_send: bool = False) -> dict:
     today_hours = today_groups.get(group_key) or today_groups.get(DTEK_GROUP)
 
     today_status = ""
-    today_slots: list[str] = []
+    today_slots: list[str] = _extract_dtek_slots(today_hours) if today_hours else []
 
     if is_emergency:
         today_status = "EmergencyShutdowns"
-        today_slots = []
-        save_schedule([], today_date)
+        save_schedule(today_slots, today_date)
     elif today_hours:
         today_status = "ScheduleApplies"
-        today_slots = _extract_dtek_slots(today_hours)
         save_schedule(today_slots, today_date)
 
     if today_status:
         today_val = f"{today_status}|{','.join(today_slots)}"
         if force_send:
-            await send_tg(
-                _format_schedule_msg(
-                    "График на сегодня", today_date, today_status, today_slots
-                )
-            )
-            await _send_house_schedule(
-                "Графік на сьогодні", today_date, today_status, today_slots
+            await _send_schedule_both(
+                "График на сегодня",
+                "Графік на сьогодні",
+                today_date,
+                today_status,
+                today_slots,
             )
         elif (
             today_date in state.sent_schedules
             and state.sent_schedules[today_date] != today_val
         ):
-            await send_tg(
-                _format_schedule_msg(
-                    "Обновился график на сегодня",
-                    today_date,
-                    today_status,
-                    today_slots,
-                )
-            )
-            await _send_house_schedule(
+            await _send_schedule_both(
+                "Обновился график на сегодня",
                 "Оновився графік на сьогодні",
                 today_date,
                 today_status,
@@ -359,13 +401,12 @@ async def fetch_yasno_schedule(force_send: bool = False) -> dict:
             title_uk = (
                 "Оновився графік на завтра" if is_changed else "Графік на завтра"
             )
-            await send_tg(
-                _format_schedule_msg(
-                    title_ru, tomorrow_date, tomorrow_status, tomorrow_slots
-                )
-            )
-            await _send_house_schedule(
-                title_uk, tomorrow_date, tomorrow_status, tomorrow_slots
+            await _send_schedule_both(
+                title_ru,
+                title_uk,
+                tomorrow_date,
+                tomorrow_status,
+                tomorrow_slots,
             )
         state.sent_schedules[tomorrow_date] = tomorrow_val
 
@@ -383,12 +424,14 @@ async def fetch_yasno_schedule(force_send: bool = False) -> dict:
 
 async def check_schedule_warning():
     conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-    cur.execute(
-        "SELECT id FROM outages WHERE end_time IS NULL ORDER BY id DESC LIMIT 1"
-    )
-    is_power_off = cur.fetchone() is not None
-    conn.close()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT id FROM outages WHERE end_time IS NULL ORDER BY id DESC LIMIT 1"
+        )
+        is_power_off = cur.fetchone() is not None
+    finally:
+        conn.close()
     if is_power_off:
         return
 
@@ -396,6 +439,9 @@ async def check_schedule_warning():
     target_dt = now + timedelta(minutes=15)
     target_time = target_dt.strftime("%H:%M")
     target_date = target_dt.strftime("%Y-%m-%d")
+
+    if _is_emergency_date(target_date):
+        return
 
     slots = load_schedule(target_date)
     for slot in slots:
