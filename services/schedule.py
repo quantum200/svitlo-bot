@@ -13,6 +13,10 @@ DTEK_JSON_URL = (
 _GROUP_SLUG = DTEK_GROUP.replace(".", "-")
 DTEK_IMAGE_URLS = (
     "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/"
+    f"images/kyiv/gpv-{_GROUP_SLUG}-emergency-diff.png",
+    "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/"
+    f"images/kyiv/gpv-{_GROUP_SLUG}-emergency.png",
+    "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/"
     f"images/kyiv/gpv-{_GROUP_SLUG}-diff.png",
     "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/"
     f"images/kyiv/gpv-{_GROUP_SLUG}.png",
