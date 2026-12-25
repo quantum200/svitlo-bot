@@ -50,10 +50,29 @@ def _parse_msg_dt(msg: dict) -> datetime | None:
 def _apply_hhmm(base_dt: datetime, hh: int, mm: int) -> datetime:
     candidate = base_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
     if (candidate - base_dt).total_seconds() > 6 * 3600:
-        candidate -= timedelta(days=1)
-    elif (base_dt - candidate).total_seconds() > 18 * 3600:
-        candidate += timedelta(days=1)
+        return candidate - timedelta(days=1)
+    if (base_dt - candidate).total_seconds() > 18 * 3600:
+        return candidate + timedelta(days=1)
     return candidate
+
+
+def _extract_event(msg: dict, cutoff: datetime | None) -> tuple[str, datetime] | None:
+    if msg.get("type") != "message":
+        return None
+    msg_dt = _parse_msg_dt(msg)
+    if msg_dt is None or (cutoff is not None and msg_dt < cutoff):
+        return None
+
+    text = _flatten_tg_text(msg.get("text"))
+    off_match = OFF_PATTERN.search(text)
+    if off_match:
+        return "off", _apply_hhmm(msg_dt, int(off_match.group(1)), int(off_match.group(2)))
+
+    on_match = ON_PATTERN.search(text)
+    if on_match:
+        return "on", _apply_hhmm(msg_dt, int(on_match.group(1)), int(on_match.group(2)))
+
+    return None
 
 
 def _extract_from_telegram_export(data: dict, days: int) -> list[dict]:
@@ -64,29 +83,18 @@ def _extract_from_telegram_export(data: dict, days: int) -> list[dict]:
     open_start: datetime | None = None
 
     for msg in messages:
-        if msg.get("type") != "message":
+        event = _extract_event(msg, cutoff)
+        if event is None:
             continue
-        msg_dt = _parse_msg_dt(msg)
-        if msg_dt is None:
-            continue
-        if cutoff is not None and msg_dt < cutoff:
-            continue
-
-        text = _flatten_tg_text(msg.get("text"))
-        off_match = OFF_PATTERN.search(text)
-        on_match = ON_PATTERN.search(text)
-
-        if off_match:
-            hh, mm = int(off_match.group(1)), int(off_match.group(2))
-            open_start = _apply_hhmm(msg_dt, hh, mm)
-        elif on_match and open_start is not None:
-            hh, mm = int(on_match.group(1)), int(on_match.group(2))
-            end_dt = _apply_hhmm(msg_dt, hh, mm)
-            if end_dt >= open_start:
+        kind, event_dt = event
+        if kind == "off":
+            open_start = event_dt
+        elif kind == "on" and open_start is not None:
+            if event_dt >= open_start:
                 records.append(
                     {
                         "start_time": open_start.isoformat(),
-                        "end_time": end_dt.isoformat(),
+                        "end_time": event_dt.isoformat(),
                         "source": "telegram_import",
                     }
                 )
@@ -103,8 +111,19 @@ def _extract_from_telegram_export(data: dict, days: int) -> list[dict]:
     return records
 
 
-def _load_records(file_path: Path, days: int) -> list[dict]:
-    data = json.loads(file_path.read_text(encoding="utf-8"))
+def _resolve_import_path(raw_path: str) -> Path:
+    base_dir = ROOT_DIR.resolve()
+    target = (base_dir / raw_path).resolve()
+    if not target.is_relative_to(base_dir):
+        raise ValueError("Import file must be placed inside the project directory")
+    if not target.is_file():
+        raise ValueError("Provided path must be an existing JSON file")
+    return target
+
+
+def _load_records(raw_path: str, days: int) -> list[dict]:
+    safe_path = _resolve_import_path(raw_path)
+    data = json.loads(safe_path.read_text(encoding="utf-8"))
     if isinstance(data, list):
         return data
     if isinstance(data, dict):
@@ -121,7 +140,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Import outage history (JSON list or Telegram Desktop result.json) into database."
     )
-    parser.add_argument("file", type=Path, help="Path to JSON file or Telegram result.json")
+    parser.add_argument(
+        "file",
+        type=str,
+        help="Path to JSON file inside the project directory (e.g. result.json)",
+    )
     parser.add_argument(
         "--days",
         type=int,

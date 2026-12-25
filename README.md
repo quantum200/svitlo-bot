@@ -88,11 +88,11 @@ uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 Щоб перенести історію відключень за останні дні (з експорту Telegram Desktop `result.json` або власного JSON-списку):
 
 ```bash
-# Попередній перегляд без запису в БД
-python scripts/import_outages.py path/to/result.json --days 4 --dry-run
+# Попередній перегляд без запису в БД (файл має лежати в корені проєкту)
+python scripts/import_outages.py result.json --days 4 --dry-run
 
 # Запис у БД (дублікати автоматично пропускаються)
-python scripts/import_outages.py path/to/result.json --days 4
+python scripts/import_outages.py result.json --days 4
 ```
 
 Формат простого JSON-файлу:
