@@ -1,144 +1,93 @@
-import sqlite3
 from datetime import datetime
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel
 import state
-from config import DB_PATH, ESP_TOKEN, SECRET_KEY, TZ
-from services.power import get_power_on_duration_texts
-from services.schedule import (
-    get_expected_power_on_text,
-    get_expected_power_on_text_uk,
-    get_next_outage_text,
-    get_next_outage_text_uk,
-)
+from config import TZ
+from routes.auth import assert_secret_value, require_esp_token, require_secret
+from services.power import record_power_off, record_power_on
 from services.stats import set_manual_daily_minutes
-from services.telegram import send_dual_tg
+from storage import import_outages, set_active_outage_start, set_bot_state
 
 router = APIRouter()
 
 
 class PowerEvent(BaseModel):
     status: str
-    secret: str
+    secret: str | None = None
 
 
-async def _close_active_outage(
-    conn: sqlite3.Connection,
-    cur: sqlite3.Cursor,
-    now: datetime,
-    manual_note_ru: str = "",
-):
-    cur.execute(
-        "SELECT id, start_time FROM outages WHERE end_time IS NULL"
-        " ORDER BY id DESC LIMIT 1"
-    )
-    active = cur.fetchone()
-    if not active:
-        return
-
-    outage_id, start_str = active
-    start_dt = datetime.fromisoformat(start_str)
-    cur.execute(
-        "UPDATE outages SET end_time = ? WHERE id = ?",
-        (now.isoformat(), outage_id),
-    )
-    conn.commit()
-
-    total_mins = int((now - start_dt).total_seconds() // 60)
-    h, m = divmod(total_mins, 60)
-    next_ru = get_next_outage_text(now)
-    next_uk = get_next_outage_text_uk(now)
-
-    await send_dual_tg(
-        f"🟢 <b>Свет дали</b> в {now.strftime('%H:%M')}{manual_note_ru}\n"
-        f"Не было: {h} ч {m:02d} мин{next_ru}",
-        f"🟢 <b>Світло з'явилося</b> о {now.strftime('%H:%M')}\n"
-        f"Не було: {h} год {m:02d} хв{next_uk}",
-    )
+class OutageImportItem(BaseModel):
+    start_time: str
+    end_time: str | None = None
+    source: str = "import"
 
 
-@router.post("/esp-ping")
-async def esp_ping(token: str, boot: int = 0):
-    if token != ESP_TOKEN:
-        raise HTTPException(status_code=403, detail="Неверный token")
+class OutageImportPayload(BaseModel):
+    records: list[OutageImportItem]
+    secret: str | None = None
 
+
+@router.post("/esp-ping", dependencies=[Depends(require_esp_token)])
+async def esp_ping(boot: int = 0):
     now = datetime.now(TZ)
+    first_ping = not state.esp_seen
     state.last_esp_ping = now
+    state.esp_seen = True
 
-    conn = sqlite3.connect(DB_PATH)
-    try:
-        await _close_active_outage(conn, conn.cursor(), now)
-    finally:
-        conn.close()
+    if state.active_outage is not None:
+        await record_power_on(now)
+    elif first_ping:
+        try:
+            await set_bot_state("last_esp_ping", now.isoformat())
+        except Exception as exc:
+            print("[FIRST ESP PING SAVE ERROR]", exc)
 
     return {"ok": True, "time": now.strftime("%H:%M:%S"), "boot": boot}
 
 
 @router.post("/power")
-async def power_event(event: PowerEvent):
-    if event.secret != SECRET_KEY:
-        raise HTTPException(status_code=403, detail="Неверный secret")
+async def power_event(
+    event: PowerEvent,
+    x_secret_key: str | None = Header(default=None, alias="X-Secret-Key"),
+):
+    assert_secret_value(event.secret, x_secret_key)
 
     status = event.status.lower().strip()
+    if status not in ("off", "on"):
+        raise HTTPException(status_code=400, detail="status must be 'on' or 'off'")
+
     now = datetime.now(TZ)
-
-    conn = sqlite3.connect(DB_PATH)
-    try:
-        cur = conn.cursor()
-
-        if status == "off":
-            cur.execute(
-                "SELECT id FROM outages WHERE end_time IS NULL"
-                " ORDER BY id DESC LIMIT 1"
-            )
-            if not cur.fetchone():
-                was_on_ru, was_on_uk = get_power_on_duration_texts(cur, now)
-                expected_ru = get_expected_power_on_text(now)
-                expected_uk = get_expected_power_on_text_uk(now)
-                msg_id = await send_dual_tg(
-                    f"🔴 <b>Свет пропал</b> в {now.strftime('%H:%M')}"
-                    f"{was_on_ru}{expected_ru}",
-                    f"🔴 <b>Світло зникло</b> о {now.strftime('%H:%M')}"
-                    f"{was_on_uk}{expected_uk}",
-                )
-                cur.execute(
-                    "INSERT INTO outages (start_time, is_ecoflow, message_id)"
-                    " VALUES (?, 0, ?)",
-                    (now.isoformat(), msg_id),
-                )
-                conn.commit()
-
-        elif status == "on":
-            await _close_active_outage(conn, cur, now)
-    finally:
-        conn.close()
+    if status == "off":
+        await record_power_off(now, source="webhook")
+    else:
+        await record_power_on(now, force_check_db=True)
 
     return {"ok": True, "received": status}
 
 
-@router.get("/force-on")
-async def force_on(secret: str):
-    if secret != SECRET_KEY:
-        raise HTTPException(status_code=403, detail="Неверный secret")
-
+@router.api_route(
+    "/force-on",
+    methods=["GET", "POST"],
+    dependencies=[Depends(require_secret)],
+)
+async def force_on():
     now = datetime.now(TZ)
-    conn = sqlite3.connect(DB_PATH)
-    try:
-        await _close_active_outage(
-            conn, conn.cursor(), now, manual_note_ru=" (подтверждено вручную)"
-        )
-    finally:
-        conn.close()
-
-    return {"ok": True}
+    closed = await record_power_on(
+        now,
+        manual_note_ru=" (подтверждено вручную)",
+        manual_note_uk=" (підтверджено вручну)",
+        force_check_db=True,
+    )
+    return {"ok": True, "closed": closed}
 
 
-@router.get("/set-daily-minutes")
-async def set_daily_minutes(secret: str, minutes: int):
-    if secret != SECRET_KEY:
-        raise HTTPException(status_code=403, detail="Неверный secret")
-
-    date_key, saved = set_manual_daily_minutes(minutes)
+@router.api_route(
+    "/set-daily-minutes",
+    methods=["GET", "POST"],
+    dependencies=[Depends(require_secret)],
+)
+async def set_daily_minutes(minutes: int):
+    date_key, saved = await set_manual_daily_minutes(minutes)
     if saved is None:
         return {"ok": True, "date": date_key, "mode": "auto"}
 
@@ -150,11 +99,13 @@ async def set_daily_minutes(secret: str, minutes: int):
         "formatted": f"{h} ч {m:02d} мин",
     }
 
-@router.get("/set-outage-start")
-async def set_outage_start(secret: str, time: str, date: str | None = None):
-    if secret != SECRET_KEY:
-        raise HTTPException(status_code=403, detail="Неверный secret")
 
+@router.api_route(
+    "/set-outage-start",
+    methods=["GET", "POST"],
+    dependencies=[Depends(require_secret)],
+)
+async def set_outage_start(time: str, date: str | None = None):
     now = datetime.now(TZ)
     try:
         h, m = map(int, time.strip().split(":"))
@@ -162,44 +113,35 @@ async def set_outage_start(secret: str, time: str, date: str | None = None):
             raise ValueError
         if date:
             y, mo, d = map(int, date.strip().split("-"))
-            start_dt = now.replace(
-                year=y, month=mo, day=d, hour=h, minute=m, second=0, microsecond=0
-            )
+            start_dt = datetime(y, mo, d, h, m, 0, tzinfo=TZ)
         else:
-            start_dt = now.replace(hour=h, minute=m, second=0, microsecond=0)
+            start_dt = datetime(now.year, now.month, now.day, h, m, 0, tzinfo=TZ)
     except ValueError:
         raise HTTPException(
             status_code=400,
-            detail="Формат: time=HH:MM (и опционально date=YYYY-MM-DD)",
+            detail="Format: time=HH:MM (and optional date=YYYY-MM-DD)",
         )
 
-    conn = sqlite3.connect(DB_PATH)
-    try:
-        cur = conn.cursor()
-        cur.execute(
-            "SELECT id FROM outages WHERE end_time IS NULL"
-            " ORDER BY id DESC LIMIT 1"
+    if start_dt > now:
+        raise HTTPException(
+            status_code=400,
+            detail="start_time cannot be in the future; pass date=YYYY-MM-DD for yesterday",
         )
-        active = cur.fetchone()
-        if active:
-            cur.execute(
-                "UPDATE outages SET start_time = ? WHERE id = ?",
-                (start_dt.isoformat(), active[0]),
-            )
-            action = "updated"
-        else:
-            cur.execute(
-                "INSERT INTO outages (start_time, is_ecoflow, message_id)"
-                " VALUES (?, 0, NULL)",
-                (start_dt.isoformat(),),
-            )
-            action = "inserted"
-        conn.commit()
-    finally:
-        conn.close()
 
+    action, outage_id = await set_active_outage_start(start_dt)
     return {
         "ok": True,
+        "id": outage_id,
         "action": action,
         "start_time": start_dt.isoformat(),
     }
+
+
+@router.post("/api/import-outages")
+async def import_outages_route(
+    payload: OutageImportPayload,
+    x_secret_key: str | None = Header(default=None, alias="X-Secret-Key"),
+):
+    assert_secret_value(payload.secret, x_secret_key)
+    result = await import_outages([item.model_dump() for item in payload.records])
+    return {"ok": True, **result}

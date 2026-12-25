@@ -1,26 +1,48 @@
+import hmac
 import os
+from pathlib import Path
 from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 
-load_dotenv()
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-CHAT_ID = os.getenv("CHAT_ID", "")
-HOUSE_CHAT_ID = os.getenv("HOUSE_CHAT_ID", "")
-SECRET_KEY = os.getenv("SECRET_KEY", "my_secret_123")
-ESP_TOKEN = os.getenv("ESP_TOKEN", "k9mP4xQ7vL2nR8wZ")
-ESP_TIMEOUT_SECONDS = int(os.getenv("ESP_TIMEOUT_SECONDS", "60"))
-ECOFLOW_WINDOW_MINUTES = int(os.getenv("ECOFLOW_WINDOW_MINUTES", "5"))
+
+def _normalize_database_url(raw_url: str) -> str:
+    url = raw_url.strip()
+    if url.startswith("postgres://"):
+        return "postgresql://" + url[len("postgres://"):]
+    return url
+
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+CHAT_ID = os.getenv("CHAT_ID", "").strip()
+HOUSE_CHAT_ID = os.getenv("HOUSE_CHAT_ID", "").strip()
+
+SECRET_KEY = os.getenv("SECRET_KEY", "").strip()
+ESP_TOKEN = os.getenv("ESP_TOKEN", "").strip()
+ESP_TIMEOUT_SECONDS = max(15, int(os.getenv("ESP_TIMEOUT_SECONDS", "60")))
+
+DATABASE_URL = _normalize_database_url(os.getenv("DATABASE_URL", ""))
+DB_PATH = str(BASE_DIR / "power.db")
+
 DTEK_GROUP = os.getenv("DTEK_GROUP", "46.1").strip()
-YASNO_URL = (
-    "https://app.yasno.ua/api/blackout-service/public/shutdowns/regions/25/dsos/902/planned-outages"
-)
+DTEK_REGION = os.getenv("DTEK_REGION", "kyiv").strip().lower()
+DTEK_REGION_LABEL_RU = os.getenv("DTEK_REGION_LABEL_RU", "ДТЕК Киев").strip()
+DTEK_REGION_LABEL_UK = os.getenv("DTEK_REGION_LABEL_UK", "ДТЕК Київ").strip()
+
+DTEK_REPO_RAW_BASE = os.getenv(
+    "DTEK_REPO_RAW_BASE",
+    "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main",
+).rstrip("/")
+DTEK_JSON_URL = f"{DTEK_REPO_RAW_BASE}/data/{DTEK_REGION}.json"
+
 ALERTS_URL = "https://ubilling.net.ua/aerialalerts/"
-ALERTS_TOKEN = os.getenv("ALERTS_TOKEN", "")
-ALERTS_REGION_UID = os.getenv("ALERTS_REGION_UID", "31")
-TZ = ZoneInfo("Europe/Kyiv")
-DB_PATH = "power.db"
-SCHEDULE_PATH = "schedule.json"
+ALERTS_TOKEN = os.getenv("ALERTS_TOKEN", "").strip()
+ALERTS_REGION_UID = os.getenv("ALERTS_REGION_UID", "31").strip()
+ALERT_REGION_NAME = os.getenv("ALERT_REGION_NAME", "Київ").strip()
+
+TZ = ZoneInfo(os.getenv("TIMEZONE", "Europe/Kyiv").strip())
 
 ALERT_TYPES_MAP = {
     "air_raid": "Воздушная тревога",
@@ -29,3 +51,15 @@ ALERT_TYPES_MAP = {
     "chemical": "Химическая угроза",
     "nuclear": "Ядерная угроза",
 }
+
+
+def verify_secret(candidate: str | None) -> bool:
+    if not SECRET_KEY or not candidate:
+        return False
+    return hmac.compare_digest(candidate.strip(), SECRET_KEY)
+
+
+def verify_esp_token(candidate: str | None) -> bool:
+    if not ESP_TOKEN or not candidate:
+        return False
+    return hmac.compare_digest(candidate.strip(), ESP_TOKEN)
