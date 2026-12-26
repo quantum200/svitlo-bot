@@ -123,8 +123,9 @@ python scripts/import_outages.py result.json --days 4
 
 ### Адміністративні (вимагають `?secret=<SECRET_KEY>` або заголовок `X-Secret-Key`)
 - `POST /power` — ручне надсилання `{"status": "on" | "off", "secret": "..."}`.
-- `GET` / `POST /force-on` — вручну закрити активне відключення.
+- `GET` / `POST /force-on?time=HH:MM&notify=1` — вручну закрити активне відключення (з опційним точним часом `time` та `date`).
 - `GET` / `POST /set-outage-start?time=HH:MM&date=YYYY-MM-DD` — скоригувати або задати початок поточного відключення.
+- `GET` / `POST /set-outage-end?time=HH:MM&date=YYYY-MM-DD` — скоригувати час завершення останнього (або вказаного через `outage_id`) відключення.
 - `GET` / `POST /set-daily-minutes?minutes=180` — ручне перевизначення хвилин за сьогодні (`-1` повертає авто-підрахунок).
 - `GET /dtek-check` — примусово перевірити та надіслати графік ДТЕК.
 - `GET /stats-day` — надіслати підсумки дня.

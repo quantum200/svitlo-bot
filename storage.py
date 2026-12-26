@@ -473,6 +473,72 @@ def close_active_outage_sync(end_time: datetime) -> tuple[int, datetime] | None:
     return closed
 
 
+def update_last_outage_end_sync(
+    end_time: datetime,
+    outage_id: int | None = None,
+) -> tuple[int, datetime, datetime] | None:
+    end_tz = end_time.astimezone(TZ)
+    updated: tuple[int, datetime, datetime] | None = None
+
+    if is_postgres():
+        with _pg_connection() as conn:
+            with conn.cursor() as cur:
+                if outage_id is not None:
+                    cur.execute(
+                        "SELECT id, start_time FROM outages WHERE id = %s FOR UPDATE",
+                        (outage_id,),
+                    )
+                else:
+                    cur.execute(
+                        "SELECT id, start_time FROM outages"
+                        " ORDER BY start_time DESC, id DESC LIMIT 1 FOR UPDATE"
+                    )
+                row = cur.fetchone()
+                if row:
+                    target_id = int(row[0])
+                    start_dt = _to_tz_datetime(row[1])
+                    if start_dt is not None:
+                        if end_tz < start_dt:
+                            raise ValueError("end_time cannot be earlier than start_time")
+                        cur.execute(
+                            "UPDATE outages SET end_time = %s WHERE id = %s",
+                            (end_tz, target_id),
+                        )
+                        updated = (target_id, start_dt, end_tz)
+            conn.commit()
+    else:
+        with _sqlite_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.cursor()
+            if outage_id is not None:
+                cur.execute(
+                    "SELECT id, start_time FROM outages WHERE id = ?",
+                    (outage_id,),
+                )
+            else:
+                cur.execute(
+                    "SELECT id, start_time FROM outages"
+                    " ORDER BY start_time DESC, id DESC LIMIT 1"
+                )
+            row = cur.fetchone()
+            if row:
+                target_id = int(row[0])
+                start_dt = _to_tz_datetime(row[1])
+                if start_dt is not None:
+                    if end_tz < start_dt:
+                        raise ValueError("end_time cannot be earlier than start_time")
+                    cur.execute(
+                        "UPDATE outages SET end_time = ? WHERE id = ?",
+                        (end_tz.isoformat(), target_id),
+                    )
+                    updated = (target_id, start_dt, end_tz)
+            conn.commit()
+
+    if updated is not None:
+        hydrate_state_sync()
+    return updated
+
+
 def set_active_outage_start_sync(start_time: datetime) -> tuple[str, int]:
     start_tz = start_time.astimezone(TZ)
     action = "inserted"
@@ -893,6 +959,13 @@ async def close_active_outage(end_time: datetime) -> tuple[int, datetime] | None
 
 async def set_active_outage_start(start_time: datetime) -> tuple[str, int]:
     return await asyncio.to_thread(set_active_outage_start_sync, start_time)
+
+
+async def update_last_outage_end(
+    end_time: datetime,
+    outage_id: int | None = None,
+) -> tuple[int, datetime, datetime] | None:
+    return await asyncio.to_thread(update_last_outage_end_sync, end_time, outage_id)
 
 
 async def get_outages_overlapping_range(

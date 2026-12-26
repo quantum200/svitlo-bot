@@ -6,7 +6,12 @@ from config import TZ
 from routes.auth import assert_secret_value, require_esp_token, require_secret
 from services.power import record_power_off, record_power_on
 from services.stats import set_manual_daily_minutes
-from storage import import_outages, set_active_outage_start, set_bot_state
+from storage import (
+    import_outages,
+    set_active_outage_start,
+    set_bot_state,
+    update_last_outage_end,
+)
 
 router = APIRouter()
 
@@ -25,6 +30,34 @@ class OutageImportItem(BaseModel):
 class OutageImportPayload(BaseModel):
     records: list[OutageImportItem]
     secret: str | None = None
+
+
+def _parse_local_datetime(
+    time_str: str,
+    date_str: str | None,
+    now: datetime,
+) -> datetime:
+    try:
+        h, m = map(int, time_str.strip().split(":"))
+        if not (0 <= h <= 23 and 0 <= m <= 59):
+            raise ValueError
+        if date_str:
+            y, mo, d = map(int, date_str.strip().split("-"))
+            parsed = datetime(y, mo, d, h, m, 0, tzinfo=TZ)
+        else:
+            parsed = datetime(now.year, now.month, now.day, h, m, 0, tzinfo=TZ)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="Format: time=HH:MM (and optional date=YYYY-MM-DD)",
+        )
+
+    if parsed > now:
+        raise HTTPException(
+            status_code=400,
+            detail="Timestamp cannot be in the future; pass date=YYYY-MM-DD for yesterday",
+        )
+    return parsed
 
 
 @router.post("/esp-ping", dependencies=[Depends(require_esp_token)])
@@ -70,15 +103,32 @@ async def power_event(
     methods=["GET", "POST"],
     dependencies=[Depends(require_secret)],
 )
-async def force_on():
+async def force_on(
+    time: str | None = None,
+    date: str | None = None,
+    notify: int = 1,
+):
     now = datetime.now(TZ)
+    end_dt = _parse_local_datetime(time, date, now) if time else now
+
+    if state.active_outage is not None and end_dt < state.active_outage.start_time:
+        raise HTTPException(
+            status_code=400,
+            detail="time cannot be earlier than active outage start_time",
+        )
+
     closed = await record_power_on(
-        now,
+        end_dt,
         manual_note_ru=" (подтверждено вручную)",
         manual_note_uk=" (підтверджено вручну)",
         force_check_db=True,
+        notify=bool(notify),
     )
-    return {"ok": True, "closed": closed}
+    return {
+        "ok": True,
+        "closed": closed,
+        "end_time": end_dt.isoformat(),
+    }
 
 
 @router.api_route(
@@ -107,26 +157,7 @@ async def set_daily_minutes(minutes: int):
 )
 async def set_outage_start(time: str, date: str | None = None):
     now = datetime.now(TZ)
-    try:
-        h, m = map(int, time.strip().split(":"))
-        if not (0 <= h <= 23 and 0 <= m <= 59):
-            raise ValueError
-        if date:
-            y, mo, d = map(int, date.strip().split("-"))
-            start_dt = datetime(y, mo, d, h, m, 0, tzinfo=TZ)
-        else:
-            start_dt = datetime(now.year, now.month, now.day, h, m, 0, tzinfo=TZ)
-    except ValueError:
-        raise HTTPException(
-            status_code=400,
-            detail="Format: time=HH:MM (and optional date=YYYY-MM-DD)",
-        )
-
-    if start_dt > now:
-        raise HTTPException(
-            status_code=400,
-            detail="start_time cannot be in the future; pass date=YYYY-MM-DD for yesterday",
-        )
+    start_dt = _parse_local_datetime(time, date, now)
 
     action, outage_id = await set_active_outage_start(start_dt)
     return {
@@ -134,6 +165,38 @@ async def set_outage_start(time: str, date: str | None = None):
         "id": outage_id,
         "action": action,
         "start_time": start_dt.isoformat(),
+    }
+
+
+@router.api_route(
+    "/set-outage-end",
+    methods=["GET", "POST"],
+    dependencies=[Depends(require_secret)],
+)
+async def set_outage_end(
+    time: str,
+    date: str | None = None,
+    outage_id: int | None = None,
+):
+    now = datetime.now(TZ)
+    end_dt = _parse_local_datetime(time, date, now)
+
+    try:
+        updated = await update_last_outage_end(end_dt, outage_id=outage_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Outage record not found")
+
+    target_id, start_dt, saved_end = updated
+    duration_minutes = max(0, int((saved_end - start_dt).total_seconds() // 60))
+    return {
+        "ok": True,
+        "id": target_id,
+        "start_time": start_dt.isoformat(),
+        "end_time": saved_end.isoformat(),
+        "duration_minutes": duration_minutes,
     }
 
 

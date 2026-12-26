@@ -64,6 +64,7 @@ async def record_power_on(
     manual_note_ru: str = "",
     manual_note_uk: str = "",
     force_check_db: bool = False,
+    notify: bool = True,
 ) -> bool:
     async with state.power_lock:
         if not force_check_db and state.active_outage is None:
@@ -73,11 +74,16 @@ async def record_power_on(
         if closed is None:
             return False
 
-        if state.last_esp_ping is not None:
+        if state.last_esp_ping is not None and state.last_esp_ping < now:
+            state.last_esp_ping = None
+        elif state.last_esp_ping is not None:
             try:
                 await set_bot_state("last_esp_ping", state.last_esp_ping.isoformat())
             except Exception as exc:
                 print("[STATE SAVE ERROR last_esp_ping]", exc)
+
+    if not notify:
+        return True
 
     _, start_dt = closed
     total_mins = max(0, int((now - start_dt).total_seconds() // 60))
@@ -96,6 +102,11 @@ async def record_power_on(
 
 async def check_esp_timeout() -> None:
     if state.last_esp_ping is None or state.active_outage is not None:
+        return
+    if (
+        state.last_completed_outage_end is not None
+        and state.last_esp_ping < state.last_completed_outage_end
+    ):
         return
 
     now = datetime.now(TZ)
