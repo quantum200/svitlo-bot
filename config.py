@@ -1,5 +1,6 @@
 import hmac
 import os
+import re
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
@@ -41,6 +42,11 @@ ALERTS_URL = "https://ubilling.net.ua/aerialalerts/"
 ALERTS_TOKEN = os.getenv("ALERTS_TOKEN", "").strip()
 ALERTS_REGION_UID = os.getenv("ALERTS_REGION_UID", "31").strip()
 ALERT_REGION_NAME = os.getenv("ALERT_REGION_NAME", "Київ").strip()
+ALERT_THREAT_CHANNELS = [
+    ch.strip().lstrip("@")
+    for ch in os.getenv("ALERT_THREAT_CHANNELS", "kyivoperat,k_dvizh").split(",")
+    if re.fullmatch(r"[A-Za-z0-9_]{3,64}", ch.strip().lstrip("@"))
+]
 
 TZ = ZoneInfo(os.getenv("TIMEZONE", "Europe/Kyiv").strip())
 

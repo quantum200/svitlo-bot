@@ -112,3 +112,25 @@ async def send_tg_photo(
     if data:
         return data.get("result", {}).get("message_id")
     return await send_tg(caption, chat_id=target_chat)
+
+
+async def edit_tg(
+    message_id: int,
+    text: str,
+    chat_id: str | None = None,
+) -> bool:
+    target_chat = chat_id or CHAT_ID
+    if not BOT_TOKEN or not target_chat or not message_id:
+        return False
+
+    data = await _post_telegram(
+        "editMessageText",
+        json_payload={
+            "chat_id": target_chat,
+            "message_id": message_id,
+            "text": text,
+            "parse_mode": "HTML",
+        },
+        timeout=15.0,
+    )
+    return data is not None

@@ -1,3 +1,5 @@
+import asyncio
+import html
 import re
 from datetime import datetime, timedelta
 import state
@@ -6,11 +8,12 @@ from config import (
     ALERTS_TOKEN,
     ALERTS_URL,
     ALERT_REGION_NAME,
+    ALERT_THREAT_CHANNELS,
     ALERT_TYPES_MAP,
     TZ,
 )
 from services.http_client import get_http_client
-from services.telegram import send_tg
+from services.telegram import edit_tg, send_tg
 from storage import delete_bot_state, set_bot_state
 
 _CLEAR_KEYWORDS = (
@@ -21,9 +24,71 @@ _CLEAR_KEYWORDS = (
     "загрози немає",
     "небезпеки немає",
     "дорозвідк",
+    "🟢",
 )
 
+_NEWS_NOISE_KEYWORDS = (
+    "наслідк",
+    "пошкоджен",
+    "постраждал",
+    "рятувальник",
+    "дснс повідомляє",
+    "дтп",
+)
+
+_ALERT_CUE_KEYWORDS = (
+    "увага",
+    "тривог",
+    "небезпек",
+    "загроз",
+    "оголошен",
+    "зліт",
+    "пуск",
+    "балістик",
+    "балістич",
+    "баллистик",
+    "міг-31",
+    "миг-31",
+    "кинджал",
+    "кінжал",
+    "дронов",
+    "бпла",
+    "шахед",
+    "ракетн",
+    "червон",
+    "жовт",
+    "🔴",
+    "🟡",
+    "🚨",
+)
+
+_BALLISTIC_KEYWORDS = ("балістик", "балістич", "баллистик")
+_MIG_KEYWORDS = ("міг-31", "миг-31", "кинджал", "кінжал")
+_MISSILE_RED_KEYWORDS = (
+    "ракетн",
+    "ракета",
+    "ракети",
+    "крилат",
+    "калібр",
+    "червон",
+    "🔴",
+)
+_DRONE_YELLOW_KEYWORDS = (
+    "дронов",
+    "дрон",
+    "бпла",
+    "шахед",
+    "shahed",
+    "геран",
+    "жовт",
+    "🟡",
+)
+
+_FOOTER_MARKERS = ("підписатися", "запропонувати новину")
 _MAX_POST_AGE = timedelta(minutes=15)
+_MAX_ALERT_POST_LEN = 450
+_ENRICH_DELAYS_SECONDS = (20, 25)
+_background_tasks: set[asyncio.Task] = set()
 
 
 def _parse_iso_datetime(value: str | None) -> datetime | None:
@@ -38,18 +103,51 @@ def _parse_iso_datetime(value: str | None) -> datetime | None:
         return None
 
 
-async def fetch_kdvizh_threat() -> str | None:
+def _clean_post_text(raw_html: str) -> str:
+    stripped = re.sub(r"<[^>]+>", " ", raw_html)
+    text = html.unescape(stripped)
+    text = re.sub(r"\s+", " ", text).strip().lower()
+    for marker in _FOOTER_MARKERS:
+        idx = text.find(marker)
+        if idx != -1:
+            text = text[:idx].strip()
+    return text
+
+
+def _classify_post_text(text: str) -> str | None:
+    if not text or len(text) > _MAX_ALERT_POST_LEN:
+        return None
+    if any(word in text for word in _CLEAR_KEYWORDS):
+        return None
+    if not any(cue in text for cue in _ALERT_CUE_KEYWORDS):
+        return None
+    if "увага" not in text and "оголошен" not in text:
+        if any(noise in text for noise in _NEWS_NOISE_KEYWORDS):
+            return None
+
+    if any(word in text for word in _BALLISTIC_KEYWORDS):
+        return "🔴 Красный уровень — баллистика"
+    if any(word in text for word in _MIG_KEYWORDS):
+        return "🔴 Красный уровень — МиГ-31К"
+    if any(word in text for word in _MISSILE_RED_KEYWORDS):
+        return "🔴 Красный уровень — ракетная угроза"
+    if any(word in text for word in _DRONE_YELLOW_KEYWORDS):
+        return "🟡 Жёлтый уровень — БпЛА"
+    return None
+
+
+async def fetch_channel_threat(channel: str) -> str | None:
     client = get_http_client()
     try:
-        resp = await client.get("https://t.me/s/k_dvizh", timeout=10.0)
+        resp = await client.get(f"https://t.me/s/{channel}", timeout=10.0)
         if resp.status_code != 200:
             return None
-        html = resp.text
+        page_html = resp.text
     except Exception as exc:
-        print("[KDVIZH ERROR]", exc)
+        print(f"[THREAT CHANNEL ERROR @{channel}]", exc)
         return None
 
-    blocks = html.split("tgme_widget_message_wrap")[-6:]
+    blocks = page_html.split("tgme_widget_message_wrap")[-8:]
     now = datetime.now(TZ)
 
     for block in reversed(blocks):
@@ -67,19 +165,48 @@ async def fetch_kdvizh_threat() -> str | None:
         if not text_match:
             continue
 
-        text = re.sub(r"<[^>]+>", " ", text_match.group(1)).lower()
-        if any(word in text for word in _CLEAR_KEYWORDS):
-            continue
-
-        if "балістик" in text:
-            return "🔴 Красный уровень — баллистика"
-        if "міг-31" in text or "кинджал" in text:
-            return "🔴 Красный уровень — МиГ-31К"
-        if "червона" in text or "ракетн" in text:
-            return "🔴 Красный уровень — ракетная угроза"
-        if "жовта" in text or "дронов" in text or "бпла" in text or "шахед" in text:
-            return "🟡 Жёлтый уровень — БпЛА"
+        threat = _classify_post_text(_clean_post_text(text_match.group(1)))
+        if threat:
+            return threat
     return None
+
+
+async def fetch_threat_level() -> tuple[str | None, str | None]:
+    for channel in ALERT_THREAT_CHANNELS:
+        threat = await fetch_channel_threat(channel)
+        if threat:
+            return threat, channel
+    return None, None
+
+
+async def _enrich_alert_message_later(
+    message_id: int,
+    now_str: str,
+    expected_start: datetime | None,
+) -> None:
+    for delay in _ENRICH_DELAYS_SECONDS:
+        await asyncio.sleep(delay)
+        if state.last_alert_status != "AIR" or state.alert_start_time != expected_start:
+            return
+        threat, _ = await fetch_threat_level()
+        if threat:
+            await edit_tg(
+                message_id,
+                f"🚨 <b>Воздушная тревога!</b> ({now_str})\n{threat}",
+            )
+            return
+
+
+def _schedule_enrichment(
+    message_id: int,
+    now_str: str,
+    expected_start: datetime | None,
+) -> None:
+    task = asyncio.create_task(
+        _enrich_alert_message_later(message_id, now_str, expected_start)
+    )
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
 
 
 async def fetch_kyiv_alert_state() -> tuple[bool, str | None, datetime | None]:
@@ -183,11 +310,13 @@ async def check_air_raid_alert() -> None:
             state.last_alert_status = current_status
             await _persist_alert_state(current_status, state.alert_start_time)
 
-            threat = await fetch_kdvizh_threat()
+            threat, _ = await fetch_threat_level()
             if threat:
                 await send_tg(f"🚨 <b>Воздушная тревога!</b> ({now_str})\n{threat}")
             else:
-                await send_tg(f"🚨 <b>{current_alert_info}!</b> ({now_str})")
+                msg_id = await send_tg(f"🚨 <b>{current_alert_info}!</b> ({now_str})")
+                if msg_id:
+                    _schedule_enrichment(msg_id, now_str, state.alert_start_time)
         else:
             prev_start = state.alert_start_time
             state.alert_start_time = None

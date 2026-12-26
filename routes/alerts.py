@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends
+from config import ALERT_THREAT_CHANNELS
 from routes.auth import require_secret
-from services.alerts import fetch_kdvizh_threat, fetch_kyiv_alert_state
+from services.alerts import fetch_kyiv_alert_state, fetch_threat_level
 from services.stats import send_daily_report
 from services.telegram import send_tg
 
@@ -10,7 +11,7 @@ router = APIRouter()
 @router.get("/alert-test", dependencies=[Depends(require_secret)])
 async def test_air_raid_alert():
     ok, is_alert, started_at = await fetch_kyiv_alert_state()
-    threat = await fetch_kdvizh_threat()
+    threat, source_channel = await fetch_threat_level()
 
     if not ok:
         status_text = "⚠️ Ошибка запроса к API тревог"
@@ -19,18 +20,24 @@ async def test_air_raid_alert():
     else:
         status_text = "✅ Сейчас тихо"
 
-    threat_text = threat if threat else "в свежих постах @k_dvizh угроз нет"
+    channels_label = ", ".join(f"@{ch}" for ch in ALERT_THREAT_CHANNELS)
+    if threat and source_channel:
+        threat_text = f"{threat} (источник: @{source_channel})"
+    else:
+        threat_text = f"в свежих постах ({channels_label}) угроз нет"
 
     await send_tg(
         f"🧪 <b>Проверка модуля тревог:</b>\n"
         f"API: {status_text}\n"
-        f"@k_dvizh: {threat_text}"
+        f"Угроза: {threat_text}"
     )
     return {
         "ok": ok,
         "kyiv_alert_now": is_alert,
         "started_at": started_at.isoformat() if started_at else None,
-        "kdvizh_threat": threat,
+        "threat": threat,
+        "threat_source": source_channel,
+        "channels": ALERT_THREAT_CHANNELS,
     }
 
 
