@@ -25,15 +25,26 @@ from storage import (
 _GROUP_SLUG = DTEK_GROUP.replace(".", "-")
 _IMAGE_BASE = f"{DTEK_REPO_RAW_BASE}/images/{DTEK_REGION}"
 
-NORMAL_IMAGE_URLS = (
+_FALLBACK_IMAGE_URLS = (
     f"{_IMAGE_BASE}/gpv-{_GROUP_SLUG}-diff.png",
     f"{_IMAGE_BASE}/gpv-{_GROUP_SLUG}.png",
 )
 
+TODAY_IMAGE_URLS = (
+    f"{_IMAGE_BASE}/gpv-{_GROUP_SLUG}-bubbles.png",
+    *_FALLBACK_IMAGE_URLS,
+)
+
+TOMORROW_IMAGE_URLS = (
+    f"{_IMAGE_BASE}/gpv-{_GROUP_SLUG}-bubbles-tomorrow.png",
+    *_FALLBACK_IMAGE_URLS,
+)
+
 EMERGENCY_IMAGE_URLS = (
+    f"{_IMAGE_BASE}/gpv-{_GROUP_SLUG}-bubbles.png",
     f"{_IMAGE_BASE}/gpv-{_GROUP_SLUG}-emergency-diff.png",
     f"{_IMAGE_BASE}/gpv-{_GROUP_SLUG}-emergency.png",
-    *NORMAL_IMAGE_URLS,
+    *_FALLBACK_IMAGE_URLS,
 )
 
 
@@ -162,9 +173,14 @@ def _format_schedule_msg(
     return header + "\n<b>Отключения:</b>\n" + "\n".join(lines)
 
 
-async def _fetch_dtek_image(status: str) -> bytes | None:
+async def _fetch_dtek_image(status: str, is_tomorrow: bool = False) -> bytes | None:
     ts = int(datetime.now(TZ).timestamp())
-    urls = EMERGENCY_IMAGE_URLS if status == "EmergencyShutdowns" else NORMAL_IMAGE_URLS
+    if is_tomorrow:
+        urls = TOMORROW_IMAGE_URLS
+    elif status == "EmergencyShutdowns":
+        urls = EMERGENCY_IMAGE_URLS
+    else:
+        urls = TODAY_IMAGE_URLS
     client = get_http_client()
     try:
         for url in urls:
@@ -187,6 +203,7 @@ async def _send_schedule_both(
     date_str: str,
     status: str,
     slots: list[str],
+    is_tomorrow: bool = False,
 ) -> None:
     ru_text = _format_schedule_msg(title_ru, date_str, status, slots, lang="ru")
     uk_text = (
@@ -201,7 +218,7 @@ async def _send_schedule_both(
             await send_tg(uk_text, chat_id=HOUSE_CHAT_ID)
         return
 
-    img_bytes = await _fetch_dtek_image(status)
+    img_bytes = await _fetch_dtek_image(status, is_tomorrow=is_tomorrow)
     if img_bytes:
         await send_tg_photo(img_bytes, ru_text)
         if HOUSE_CHAT_ID:
@@ -492,6 +509,7 @@ async def fetch_yasno_schedule(
                 tomorrow_date,
                 tomorrow_status,
                 tomorrow_slots,
+                is_tomorrow=True,
             )
 
     return {
