@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 import state
 from config import (
@@ -14,6 +15,7 @@ from services.http_client import get_http_client
 from services.schedule_image import format_uk_date, generate_schedule_image
 from services.telegram import send_dual_tg, send_tg, send_tg_photo
 from storage import (
+    get_outages_overlapping_range,
     get_schedule_record,
     load_schedule,
     mark_warning_sent,
@@ -502,42 +504,127 @@ async def fetch_yasno_schedule(
     }
 
 
-async def check_schedule_warning() -> None:
-    if state.active_outage is not None:
+@dataclass(frozen=True)
+class _ScheduledSlot:
+    date_str: str
+    start_s: str
+    end_s: str
+    start_dt: datetime
+    end_dt: datetime
+
+
+def _get_day_slots(date_str: str) -> list[_ScheduledSlot]:
+    if _is_emergency_date(date_str):
+        return []
+    y, mo, d = map(int, date_str.split("-"))
+    next_day = datetime(y, mo, d, tzinfo=TZ) + timedelta(days=1)
+    result: list[_ScheduledSlot] = []
+
+    for raw_slot in load_schedule(date_str):
+        parsed = _parse_slot(raw_slot)
+        if not parsed:
+            continue
+        start_s, end_s, s_min, e_min = parsed
+        if not (0 <= s_min < 24 * 60) or e_min <= s_min:
+            continue
+        s_hh, s_mm = divmod(s_min, 60)
+        start_dt = datetime(y, mo, d, s_hh, s_mm, tzinfo=TZ)
+        if e_min >= 24 * 60:
+            end_dt = datetime(next_day.year, next_day.month, next_day.day, 0, 0, tzinfo=TZ)
+        else:
+            e_hh, e_mm = divmod(e_min, 60)
+            end_dt = datetime(y, mo, d, e_hh, e_mm, tzinfo=TZ)
+        result.append(
+            _ScheduledSlot(
+                date_str=date_str,
+                start_s=start_s,
+                end_s=end_s,
+                start_dt=start_dt,
+                end_dt=end_dt,
+            )
+        )
+
+    result.sort(key=lambda item: item.start_dt)
+    return result
+
+
+async def _maybe_send_skipped_notice(slot: _ScheduledSlot) -> None:
+    skip_key = f"{slot.date_str}_{slot.start_s}_skipped"
+    if skip_key in state.sent_warnings:
         return
 
-    now = datetime.now(TZ)
+    rows = await get_outages_overlapping_range(
+        slot.start_dt - timedelta(minutes=20),
+        slot.end_dt,
+    )
+    if rows:
+        state.sent_warnings.add(skip_key)
+        return
+
+    await mark_warning_sent(skip_key)
+    ru_text = (
+        f"✅ <b>Плановое отключение с {slot.start_s} до {slot.end_s} не состоялось</b>"
+        " — свет не выключали"
+    )
+    uk_text = (
+        f"✅ <b>Планове відключення з {slot.start_s} до {slot.end_s} не відбулося</b>"
+        " — світло не вимикали"
+    )
+    await send_dual_tg(ru_text, uk_text)
+
+
+async def _check_skipped_slots(now: datetime) -> None:
+    if not state.esp_seen:
+        return
+
+    candidate_dates = [
+        (now - timedelta(days=1)).strftime("%Y-%m-%d"),
+        now.strftime("%Y-%m-%d"),
+    ]
+    for date_str in candidate_dates:
+        day_slots = _get_day_slots(date_str)
+        for idx, slot in enumerate(day_slots):
+            if slot.end_dt > now:
+                continue
+            if idx + 1 < len(day_slots):
+                next_slot = day_slots[idx + 1]
+                mins_until_next = (next_slot.start_dt - now).total_seconds() / 60.0
+                if 28.0 <= mins_until_next <= 31.0:
+                    await _maybe_send_skipped_notice(slot)
+            else:
+                mins_since_end = (now - slot.end_dt).total_seconds() / 60.0
+                if 5.0 <= mins_since_end <= 10.0:
+                    await _maybe_send_skipped_notice(slot)
+
+
+async def _check_upcoming_warnings(now: datetime) -> None:
     candidate_dates = [
         now.strftime("%Y-%m-%d"),
         (now + timedelta(days=1)).strftime("%Y-%m-%d"),
     ]
-
     for date_str in candidate_dates:
-        if _is_emergency_date(date_str):
-            continue
-        y, mo, d = map(int, date_str.split("-"))
-        for raw_slot in load_schedule(date_str):
-            parsed = _parse_slot(raw_slot)
-            if not parsed:
-                continue
-            start_s, end_s, s_min, _ = parsed
-            if not (0 <= s_min < 24 * 60):
-                continue
-            hh, mm = divmod(s_min, 60)
-            slot_start_dt = datetime(y, mo, d, hh, mm, tzinfo=TZ)
-            mins_until = (slot_start_dt - now).total_seconds() / 60.0
-
+        for slot in _get_day_slots(date_str):
+            mins_until = (slot.start_dt - now).total_seconds() / 60.0
             if 13.0 <= mins_until <= 16.0:
-                warn_key = f"{date_str}_{start_s}"
+                warn_key = f"{slot.date_str}_{slot.start_s}"
                 if warn_key in state.sent_warnings:
                     continue
                 await mark_warning_sent(warn_key)
                 ru_text = (
                     f"⚡ <b>Через 15 минут плановое отключение</b>\n"
-                    f"По графику (группа {DTEK_GROUP}): с {start_s} до {end_s}"
+                    f"По графику (группа {DTEK_GROUP}): с {slot.start_s} до {slot.end_s}"
                 )
                 uk_text = (
                     f"⚡ <b>Через 15 хвилин планове відключення</b>\n"
-                    f"За графіком (група {DTEK_GROUP}): з {start_s} до {end_s}"
+                    f"За графіком (група {DTEK_GROUP}): з {slot.start_s} до {slot.end_s}"
                 )
                 await send_dual_tg(ru_text, uk_text)
+
+
+async def check_schedule_warning() -> None:
+    if state.active_outage is not None:
+        return
+
+    now = datetime.now(TZ)
+    await _check_skipped_slots(now)
+    await _check_upcoming_warnings(now)
