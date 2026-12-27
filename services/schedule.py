@@ -392,9 +392,11 @@ async def fetch_yasno_schedule(
     silent_if_empty: bool = False,
 ) -> dict:
     client = get_http_client()
+    ts = int(datetime.now(TZ).timestamp())
     try:
         resp = await client.get(
             DTEK_JSON_URL,
+            params={"t": ts},
             headers={"Cache-Control": "no-cache"},
             timeout=15.0,
         )
