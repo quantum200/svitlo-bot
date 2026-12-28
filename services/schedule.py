@@ -1,13 +1,17 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+import re
 import state
 from config import (
+    DTEK_GITHUB_BRANCH,
+    DTEK_GITHUB_REPO,
     DTEK_GROUP,
     DTEK_JSON_URL,
     DTEK_REGION,
     DTEK_REGION_LABEL_RU,
     DTEK_REGION_LABEL_UK,
     DTEK_REPO_RAW_BASE,
+    GITHUB_TOKEN,
     HOUSE_CHAT_ID,
     TZ,
 )
@@ -23,29 +27,86 @@ from storage import (
 )
 
 _GROUP_SLUG = DTEK_GROUP.replace(".", "-")
-_IMAGE_BASE = f"{DTEK_REPO_RAW_BASE}/images/{DTEK_REGION}"
+_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+_last_commit_etag: str | None = None
+_last_commit_sha: str | None = None
 
-_FALLBACK_IMAGE_URLS = (
-    f"{_IMAGE_BASE}/gpv-{_GROUP_SLUG}-diff.png",
-    f"{_IMAGE_BASE}/gpv-{_GROUP_SLUG}.png",
-)
 
-TODAY_IMAGE_URLS = (
-    f"{_IMAGE_BASE}/gpv-{_GROUP_SLUG}-bubbles.png",
-    *_FALLBACK_IMAGE_URLS,
-)
+def _build_raw_base(commit_sha: str | None = None) -> str:
+    if commit_sha and _SHA_RE.fullmatch(commit_sha):
+        return f"https://raw.githubusercontent.com/{DTEK_GITHUB_REPO}/{commit_sha}"
+    return DTEK_REPO_RAW_BASE
 
-TOMORROW_IMAGE_URLS = (
-    f"{_IMAGE_BASE}/gpv-{_GROUP_SLUG}-bubbles-tomorrow.png",
-    *_FALLBACK_IMAGE_URLS,
-)
 
-EMERGENCY_IMAGE_URLS = (
-    f"{_IMAGE_BASE}/gpv-{_GROUP_SLUG}-bubbles.png",
-    f"{_IMAGE_BASE}/gpv-{_GROUP_SLUG}-emergency-diff.png",
-    f"{_IMAGE_BASE}/gpv-{_GROUP_SLUG}-emergency.png",
-    *_FALLBACK_IMAGE_URLS,
-)
+def _build_image_urls(
+    status: str,
+    is_tomorrow: bool = False,
+    commit_sha: str | None = None,
+) -> tuple[str, ...]:
+    image_base = f"{_build_raw_base(commit_sha)}/images/{DTEK_REGION}"
+    fallbacks = (
+        f"{image_base}/gpv-{_GROUP_SLUG}-diff.png",
+        f"{image_base}/gpv-{_GROUP_SLUG}.png",
+    )
+    if is_tomorrow:
+        return (
+            f"{image_base}/gpv-{_GROUP_SLUG}-bubbles-tomorrow.png",
+            *fallbacks,
+        )
+    if status == "EmergencyShutdowns":
+        return (
+            f"{image_base}/gpv-{_GROUP_SLUG}-bubbles.png",
+            f"{image_base}/gpv-{_GROUP_SLUG}-emergency-diff.png",
+            f"{image_base}/gpv-{_GROUP_SLUG}-emergency.png",
+            *fallbacks,
+        )
+    return (
+        f"{image_base}/gpv-{_GROUP_SLUG}-bubbles.png",
+        *fallbacks,
+    )
+
+
+async def _resolve_latest_commit_sha() -> tuple[str | None, bool]:
+    global _last_commit_etag, _last_commit_sha
+    url = f"https://api.github.com/repos/{DTEK_GITHUB_REPO}/commits"
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "svitlo-bot",
+    }
+    if GITHUB_TOKEN:
+        headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
+    if _last_commit_etag:
+        headers["If-None-Match"] = _last_commit_etag
+
+    client = get_http_client()
+    try:
+        resp = await client.get(
+            url,
+            params={
+                "path": f"data/{DTEK_REGION}.json",
+                "sha": DTEK_GITHUB_BRANCH,
+                "per_page": 1,
+            },
+            headers=headers,
+            timeout=10.0,
+        )
+        if resp.status_code == 304:
+            return _last_commit_sha, True
+        if resp.status_code == 200:
+            commits = resp.json()
+            if isinstance(commits, list) and commits:
+                sha = str(commits[0].get("sha", "")).strip()
+                if _SHA_RE.fullmatch(sha):
+                    _last_commit_sha = sha
+                    etag = resp.headers.get("ETag")
+                    if etag:
+                        _last_commit_etag = etag
+                    return sha, False
+        else:
+            print(f"[DTEK GITHUB COMMIT HTTP {resp.status_code}]")
+    except Exception as exc:
+        print("[DTEK GITHUB COMMIT CHECK ERROR]", exc)
+    return None, False
 
 
 def mins_to_hhmm(val) -> str:
@@ -173,20 +234,17 @@ def _format_schedule_msg(
     return header + "\n<b>Отключения:</b>\n" + "\n".join(lines)
 
 
-async def _fetch_dtek_image(status: str, is_tomorrow: bool = False) -> bytes | None:
-    ts = int(datetime.now(TZ).timestamp())
-    if is_tomorrow:
-        urls = TOMORROW_IMAGE_URLS
-    elif status == "EmergencyShutdowns":
-        urls = EMERGENCY_IMAGE_URLS
-    else:
-        urls = TODAY_IMAGE_URLS
+async def _fetch_dtek_image(
+    status: str,
+    is_tomorrow: bool = False,
+    commit_sha: str | None = None,
+) -> bytes | None:
+    urls = _build_image_urls(status, is_tomorrow=is_tomorrow, commit_sha=commit_sha)
     client = get_http_client()
     try:
         for url in urls:
             resp = await client.get(
                 url,
-                params={"t": ts},
                 headers={"Cache-Control": "no-cache"},
                 timeout=15.0,
             )
@@ -204,6 +262,7 @@ async def _send_schedule_both(
     status: str,
     slots: list[str],
     is_tomorrow: bool = False,
+    commit_sha: str | None = None,
 ) -> None:
     ru_text = _format_schedule_msg(title_ru, date_str, status, slots, lang="ru")
     uk_text = (
@@ -218,7 +277,11 @@ async def _send_schedule_both(
             await send_tg(uk_text, chat_id=HOUSE_CHAT_ID)
         return
 
-    img_bytes = await _fetch_dtek_image(status, is_tomorrow=is_tomorrow)
+    img_bytes = await _fetch_dtek_image(
+        status,
+        is_tomorrow=is_tomorrow,
+        commit_sha=commit_sha,
+    )
     if img_bytes:
         await send_tg_photo(img_bytes, ru_text)
         if HOUSE_CHAT_ID:
@@ -408,12 +471,40 @@ async def fetch_yasno_schedule(
     force_send: bool = False,
     silent_if_empty: bool = False,
 ) -> dict:
+    now = datetime.now(TZ)
+    today_date = now.strftime("%Y-%m-%d")
+    tomorrow_date = (now + timedelta(days=1)).strftime("%Y-%m-%d")
+
+    commit_sha, unchanged = await _resolve_latest_commit_sha()
+    if unchanged and not force_send and today_date in state.schedules:
+        today_rec = get_schedule_record(today_date)
+        tomorrow_rec = get_schedule_record(tomorrow_date)
+        return {
+            "ok": True,
+            "unchanged": True,
+            "commit": commit_sha,
+            "group": DTEK_GROUP,
+            "today": {
+                "date": today_date,
+                "status": today_rec.status if today_rec else "",
+                "slots": list(today_rec.slots) if today_rec else [],
+            },
+            "tomorrow": {
+                "date": tomorrow_date,
+                "status": tomorrow_rec.status if tomorrow_rec else "",
+                "slots": list(tomorrow_rec.slots) if tomorrow_rec else [],
+            },
+        }
+
+    json_url = (
+        f"{_build_raw_base(commit_sha)}/data/{DTEK_REGION}.json"
+        if commit_sha
+        else DTEK_JSON_URL
+    )
     client = get_http_client()
-    ts = int(datetime.now(TZ).timestamp())
     try:
         resp = await client.get(
-            DTEK_JSON_URL,
-            params={"t": ts},
+            json_url,
             headers={"Cache-Control": "no-cache"},
             timeout=15.0,
         )
@@ -434,9 +525,6 @@ async def fetch_yasno_schedule(
         except (ValueError, TypeError):
             continue
 
-    now = datetime.now(TZ)
-    today_date = now.strftime("%Y-%m-%d")
-    tomorrow_date = (now + timedelta(days=1)).strftime("%Y-%m-%d")
     group_key = f"GPV{DTEK_GROUP}"
 
     was_completely_empty = len(state.schedules) == 0
@@ -467,6 +555,7 @@ async def fetch_yasno_schedule(
                 today_date,
                 today_status,
                 today_slots,
+                commit_sha=commit_sha,
             )
         elif changed_today:
             await _send_schedule_both(
@@ -475,6 +564,7 @@ async def fetch_yasno_schedule(
                 today_date,
                 today_status,
                 today_slots,
+                commit_sha=commit_sha,
             )
 
     tomorrow_groups = by_date.get(tomorrow_date) or {}
@@ -510,10 +600,12 @@ async def fetch_yasno_schedule(
                 tomorrow_status,
                 tomorrow_slots,
                 is_tomorrow=True,
+                commit_sha=commit_sha,
             )
 
     return {
         "ok": True,
+        "commit": commit_sha,
         "group": DTEK_GROUP,
         "today": {"date": today_date, "status": today_status, "slots": today_slots},
         "tomorrow": {

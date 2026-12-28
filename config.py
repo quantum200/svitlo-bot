@@ -32,11 +32,17 @@ DTEK_REGION = os.getenv("DTEK_REGION", "kyiv").strip().lower()
 DTEK_REGION_LABEL_RU = os.getenv("DTEK_REGION_LABEL_RU", "ДТЕК Киев").strip()
 DTEK_REGION_LABEL_UK = os.getenv("DTEK_REGION_LABEL_UK", "ДТЕК Київ").strip()
 
+DTEK_GITHUB_REPO = os.getenv(
+    "DTEK_GITHUB_REPO",
+    "uapowerguardkit/outage-data-ua",
+).strip().strip("/")
+DTEK_GITHUB_BRANCH = os.getenv("DTEK_GITHUB_BRANCH", "main").strip()
 DTEK_REPO_RAW_BASE = os.getenv(
     "DTEK_REPO_RAW_BASE",
-    "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main",
+    f"https://raw.githubusercontent.com/{DTEK_GITHUB_REPO}/{DTEK_GITHUB_BRANCH}",
 ).rstrip("/")
 DTEK_JSON_URL = f"{DTEK_REPO_RAW_BASE}/data/{DTEK_REGION}.json"
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
 
 ALERTS_URL = "https://ubilling.net.ua/aerialalerts/"
 ALERTS_TOKEN = os.getenv("ALERTS_TOKEN", "").strip()

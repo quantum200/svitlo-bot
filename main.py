@@ -52,10 +52,10 @@ async def lifespan(_app: FastAPI):
     scheduler.add_job(
         fetch_yasno_schedule,
         "interval",
-        minutes=5,
+        minutes=2,
         coalesce=True,
         max_instances=1,
-        misfire_grace_time=120,
+        misfire_grace_time=60,
     )
     scheduler.add_job(
         check_esp_timeout,
