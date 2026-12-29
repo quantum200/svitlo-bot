@@ -539,6 +539,99 @@ def update_last_outage_end_sync(
     return updated
 
 
+def _select_deletable_outages(
+    candidates: list[tuple],
+    now: datetime,
+    outage_id: int | None,
+    limit: int,
+    max_minutes: int,
+) -> tuple[list[int], list[dict[str, Any]]]:
+    target_ids: list[int] = []
+    deleted: list[dict[str, Any]] = []
+    for row in candidates:
+        row_id = int(row[0])
+        s_dt = _to_tz_datetime(row[1])
+        e_dt = _to_tz_datetime(row[2])
+        if s_dt is None:
+            continue
+        effective_end = e_dt or now
+        dur_min = max(0, int((effective_end - s_dt).total_seconds() // 60))
+        if outage_id is None and dur_min > max_minutes:
+            continue
+        target_ids.append(row_id)
+        deleted.append(
+            {
+                "id": row_id,
+                "start_time": s_dt.isoformat(),
+                "end_time": e_dt.isoformat() if e_dt else None,
+                "duration_minutes": dur_min,
+                "source": str(row[3] or "esp"),
+            }
+        )
+        if outage_id is None and len(target_ids) >= limit:
+            break
+    return target_ids, deleted
+
+
+def delete_outages_sync(
+    outage_id: int | None = None,
+    limit: int = 1,
+    max_minutes: int = 15,
+) -> list[dict[str, Any]]:
+    now = datetime.now(TZ)
+    deleted: list[dict[str, Any]] = []
+
+    if is_postgres():
+        with _pg_connection() as conn:
+            with conn.cursor() as cur:
+                if outage_id is not None:
+                    cur.execute(
+                        "SELECT id, start_time, end_time, source FROM outages"
+                        " WHERE id = %s FOR UPDATE",
+                        (outage_id,),
+                    )
+                else:
+                    cur.execute(
+                        "SELECT id, start_time, end_time, source FROM outages"
+                        " WHERE end_time IS NOT NULL"
+                        " ORDER BY start_time DESC, id DESC LIMIT 10 FOR UPDATE"
+                    )
+                target_ids, deleted = _select_deletable_outages(
+                    cur.fetchall(), now, outage_id, limit, max_minutes
+                )
+                if target_ids:
+                    cur.execute(
+                        "DELETE FROM outages WHERE id = ANY(%s)",
+                        (target_ids,),
+                    )
+            conn.commit()
+    else:
+        with _sqlite_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.cursor()
+            if outage_id is not None:
+                cur.execute(
+                    "SELECT id, start_time, end_time, source FROM outages WHERE id = ?",
+                    (outage_id,),
+                )
+            else:
+                cur.execute(
+                    "SELECT id, start_time, end_time, source FROM outages"
+                    " WHERE end_time IS NOT NULL"
+                    " ORDER BY start_time DESC, id DESC LIMIT 10"
+                )
+            target_ids, deleted = _select_deletable_outages(
+                cur.fetchall(), now, outage_id, limit, max_minutes
+            )
+            for row_id in target_ids:
+                cur.execute("DELETE FROM outages WHERE id = ?", (row_id,))
+            conn.commit()
+
+    if deleted:
+        hydrate_state_sync()
+    return deleted
+
+
 def set_active_outage_start_sync(start_time: datetime) -> tuple[str, int]:
     start_tz = start_time.astimezone(TZ)
     action = "inserted"
@@ -966,6 +1059,14 @@ async def update_last_outage_end(
     outage_id: int | None = None,
 ) -> tuple[int, datetime, datetime] | None:
     return await asyncio.to_thread(update_last_outage_end_sync, end_time, outage_id)
+
+
+async def delete_outages(
+    outage_id: int | None = None,
+    limit: int = 1,
+    max_minutes: int = 15,
+) -> list[dict[str, Any]]:
+    return await asyncio.to_thread(delete_outages_sync, outage_id, limit, max_minutes)
 
 
 async def get_outages_overlapping_range(

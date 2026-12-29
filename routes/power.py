@@ -1,5 +1,5 @@
 from datetime import datetime
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel
 import state
 from config import TZ
@@ -7,6 +7,7 @@ from routes.auth import assert_secret_value, require_esp_token, require_secret
 from services.power import record_power_off, record_power_on
 from services.stats import set_manual_daily_minutes
 from storage import (
+    delete_outages,
     import_outages,
     set_active_outage_start,
     set_bot_state,
@@ -197,6 +198,33 @@ async def set_outage_end(
         "start_time": start_dt.isoformat(),
         "end_time": saved_end.isoformat(),
         "duration_minutes": duration_minutes,
+    }
+
+
+@router.api_route(
+    "/delete-outage",
+    methods=["GET", "POST", "DELETE"],
+    dependencies=[Depends(require_secret)],
+)
+async def delete_outage_route(
+    outage_id: int | None = None,
+    limit: int = Query(default=1, ge=1, le=5),
+    max_minutes: int = Query(default=15, ge=0, le=1440),
+):
+    deleted = await delete_outages(
+        outage_id=outage_id,
+        limit=limit,
+        max_minutes=max_minutes,
+    )
+    return {
+        "ok": True,
+        "deleted_count": len(deleted),
+        "deleted": deleted,
+        "last_power_on": (
+            state.last_completed_outage_end.isoformat()
+            if state.last_completed_outage_end
+            else None
+        ),
     }
 
 
