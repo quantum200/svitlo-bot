@@ -23,6 +23,7 @@ HOUSE_CHAT_ID = os.getenv("HOUSE_CHAT_ID", "").strip()
 SECRET_KEY = os.getenv("SECRET_KEY", "").strip()
 ESP_TOKEN = os.getenv("ESP_TOKEN", "").strip()
 ESP_TIMEOUT_SECONDS = max(15, int(os.getenv("ESP_TIMEOUT_SECONDS", "60")))
+FALSE_OUTAGE_MAX_SECONDS = max(0, int(os.getenv("FALSE_OUTAGE_MAX_SECONDS", "180")))
 
 DATABASE_URL = _normalize_database_url(os.getenv("DATABASE_URL", ""))
 DB_PATH = str(BASE_DIR / "power.db")

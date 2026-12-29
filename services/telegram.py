@@ -134,3 +134,22 @@ async def edit_tg(
         timeout=15.0,
     )
     return data is not None
+
+
+async def delete_tg(
+    message_id: int | None,
+    chat_id: str | None = None,
+) -> bool:
+    target_chat = chat_id or CHAT_ID
+    if not BOT_TOKEN or not target_chat or not message_id:
+        return False
+
+    data = await _post_telegram(
+        "deleteMessage",
+        json_payload={
+            "chat_id": target_chat,
+            "message_id": message_id,
+        },
+        timeout=15.0,
+    )
+    return data is not None

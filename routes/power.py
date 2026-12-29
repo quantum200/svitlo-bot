@@ -4,7 +4,7 @@ from pydantic import BaseModel
 import state
 from config import TZ
 from routes.auth import assert_secret_value, require_esp_token, require_secret
-from services.power import record_power_off, record_power_on
+from services.power import handle_esp_power_return, record_power_off, record_power_on
 from services.stats import set_manual_daily_minutes
 from storage import (
     delete_outages,
@@ -69,7 +69,7 @@ async def esp_ping(boot: int = 0):
     state.esp_seen = True
 
     if state.active_outage is not None:
-        await record_power_on(now)
+        await handle_esp_power_return(now, boot=boot)
     elif first_ping:
         try:
             await set_bot_state("last_esp_ping", now.isoformat())

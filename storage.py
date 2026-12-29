@@ -244,7 +244,7 @@ def hydrate_state_sync() -> None:
         with _pg_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT id, start_time FROM outages WHERE end_time IS NULL"
+                    "SELECT id, start_time, source FROM outages WHERE end_time IS NULL"
                     " ORDER BY id DESC LIMIT 1"
                 )
                 active_row = cur.fetchone()
@@ -270,7 +270,7 @@ def hydrate_state_sync() -> None:
         with _sqlite_connection() as conn:
             cur = conn.cursor()
             cur.execute(
-                "SELECT id, start_time FROM outages WHERE end_time IS NULL"
+                "SELECT id, start_time, source FROM outages WHERE end_time IS NULL"
                 " ORDER BY id DESC LIMIT 1"
             )
             active_row = cur.fetchone()
@@ -295,8 +295,13 @@ def hydrate_state_sync() -> None:
 
     if active_row:
         start_dt = _to_tz_datetime(active_row[1])
+        row_source = str(active_row[2] or "esp") if len(active_row) > 2 else "esp"
         state.active_outage = (
-            state.ActiveOutage(id=int(active_row[0]), start_time=start_dt)
+            state.ActiveOutage(
+                id=int(active_row[0]),
+                start_time=start_dt,
+                source=row_source,
+            )
             if start_dt
             else None
         )
@@ -388,7 +393,11 @@ def open_outage_if_none_sync(start_time: datetime, source: str = "esp") -> int |
             conn.commit()
 
     if outage_id is not None:
-        state.active_outage = state.ActiveOutage(id=outage_id, start_time=start_tz)
+        state.active_outage = state.ActiveOutage(
+            id=outage_id,
+            start_time=start_tz,
+            source=source,
+        )
     return outage_id
 
 
@@ -632,6 +641,64 @@ def delete_outages_sync(
     return deleted
 
 
+def cancel_active_outage_sync() -> tuple[int, datetime, str, int | None, int | None] | None:
+    cancelled: tuple[int, datetime, str, int | None, int | None] | None = None
+
+    if is_postgres():
+        with _pg_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    DELETE FROM outages
+                    WHERE id = (
+                        SELECT id FROM outages
+                        WHERE end_time IS NULL
+                        ORDER BY id DESC
+                        LIMIT 1
+                        FOR UPDATE SKIP LOCKED
+                    )
+                    RETURNING id, start_time, source, message_id, house_message_id
+                    """
+                )
+                row = cur.fetchone()
+                if row:
+                    start_dt = _to_tz_datetime(row[1])
+                    if start_dt is not None:
+                        cancelled = (
+                            int(row[0]),
+                            start_dt,
+                            str(row[2] or "esp"),
+                            int(row[3]) if row[3] is not None else None,
+                            int(row[4]) if row[4] is not None else None,
+                        )
+            conn.commit()
+    else:
+        with _sqlite_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT id, start_time, source, message_id, house_message_id"
+                " FROM outages WHERE end_time IS NULL ORDER BY id DESC LIMIT 1"
+            )
+            row = cur.fetchone()
+            if row:
+                start_dt = _to_tz_datetime(row[1])
+                cur.execute("DELETE FROM outages WHERE id = ?", (row[0],))
+                if start_dt is not None:
+                    cancelled = (
+                        int(row[0]),
+                        start_dt,
+                        str(row[2] or "esp"),
+                        int(row[3]) if row[3] is not None else None,
+                        int(row[4]) if row[4] is not None else None,
+                    )
+            conn.commit()
+
+    if cancelled is not None:
+        hydrate_state_sync()
+    return cancelled
+
+
 def set_active_outage_start_sync(start_time: datetime) -> tuple[str, int]:
     start_tz = start_time.astimezone(TZ)
     action = "inserted"
@@ -648,7 +715,7 @@ def set_active_outage_start_sync(start_time: datetime) -> tuple[str, int]:
                 if active:
                     outage_id = int(active[0])
                     cur.execute(
-                        "UPDATE outages SET start_time = %s WHERE id = %s",
+                        "UPDATE outages SET start_time = %s, source = 'manual' WHERE id = %s",
                         (start_tz, outage_id),
                     )
                     action = "updated"
@@ -672,7 +739,7 @@ def set_active_outage_start_sync(start_time: datetime) -> tuple[str, int]:
             if active:
                 outage_id = int(active[0])
                 cur.execute(
-                    "UPDATE outages SET start_time = ? WHERE id = ?",
+                    "UPDATE outages SET start_time = ?, source = 'manual' WHERE id = ?",
                     (start_tz.isoformat(), outage_id),
                 )
                 action = "updated"
@@ -685,7 +752,11 @@ def set_active_outage_start_sync(start_time: datetime) -> tuple[str, int]:
                 action = "inserted"
             conn.commit()
 
-    state.active_outage = state.ActiveOutage(id=outage_id, start_time=start_tz)
+    state.active_outage = state.ActiveOutage(
+        id=outage_id,
+        start_time=start_tz,
+        source="manual",
+    )
     return action, outage_id
 
 
@@ -1048,6 +1119,10 @@ async def update_outage_messages(
 
 async def close_active_outage(end_time: datetime) -> tuple[int, datetime] | None:
     return await asyncio.to_thread(close_active_outage_sync, end_time)
+
+
+async def cancel_active_outage() -> tuple[int, datetime, str, int | None, int | None] | None:
+    return await asyncio.to_thread(cancel_active_outage_sync)
 
 
 async def set_active_outage_start(start_time: datetime) -> tuple[str, int]:

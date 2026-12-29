@@ -1,14 +1,21 @@
 from datetime import datetime
 import state
-from config import ESP_TIMEOUT_SECONDS, TZ
+from config import (
+    CHAT_ID,
+    ESP_TIMEOUT_SECONDS,
+    FALSE_OUTAGE_MAX_SECONDS,
+    HOUSE_CHAT_ID,
+    TZ,
+)
 from services.schedule import (
     get_expected_power_on_text,
     get_expected_power_on_text_uk,
     get_next_outage_text,
     get_next_outage_text_uk,
 )
-from services.telegram import send_dual_tg
+from services.telegram import delete_tg, send_dual_tg
 from storage import (
+    cancel_active_outage,
     close_active_outage,
     open_outage_if_none,
     set_bot_state,
@@ -25,6 +32,16 @@ def get_power_on_duration_texts(now: datetime) -> tuple[str, str]:
         return "", ""
     h, m = divmod(total_mins, 60)
     return f"\nСвет был: {h} ч {m:02d} мин", f"\nСвітло було: {h} год {m:02d} хв"
+
+
+async def _delete_outage_messages(
+    message_id: int | None,
+    house_message_id: int | None,
+) -> None:
+    if message_id:
+        await delete_tg(message_id, chat_id=CHAT_ID)
+    if house_message_id and HOUSE_CHAT_ID:
+        await delete_tg(house_message_id, chat_id=HOUSE_CHAT_ID)
 
 
 async def record_power_off(outage_start: datetime, source: str = "esp") -> bool:
@@ -52,10 +69,20 @@ async def record_power_off(outage_start: datetime, source: str = "esp") -> bool:
         f"🔴 <b>Світло зникло</b> о {outage_start.strftime('%H:%M')}"
         f"{was_on_uk}{expected_uk}",
     )
-    try:
-        await update_outage_messages(outage_id, msg_id, house_msg_id)
-    except Exception as exc:
-        print("[OUTAGE MSG UPDATE ERROR]", exc)
+
+    should_delete_sent = False
+    async with state.power_lock:
+        if state.active_outage is None or state.active_outage.id != outage_id:
+            should_delete_sent = True
+        else:
+            try:
+                await update_outage_messages(outage_id, msg_id, house_msg_id)
+            except Exception as exc:
+                print("[OUTAGE MSG UPDATE ERROR]", exc)
+
+    if should_delete_sent:
+        await _delete_outage_messages(msg_id, house_msg_id)
+        return False
     return True
 
 
@@ -98,6 +125,42 @@ async def record_power_on(
         f"Не було: {h} год {m:02d} хв{next_uk}",
     )
     return True
+
+
+async def handle_esp_power_return(now: datetime, boot: int = 0) -> bool:
+    cancelled_messages: tuple[int | None, int | None] | None = None
+
+    async with state.power_lock:
+        active = state.active_outage
+        if active is None:
+            return False
+
+        elapsed_sec = max(0, int((now - active.start_time).total_seconds()))
+        is_false_outage = active.source == "esp" and (
+            boot == 0
+            or (FALSE_OUTAGE_MAX_SECONDS > 0 and elapsed_sec <= FALSE_OUTAGE_MAX_SECONDS)
+        )
+        if is_false_outage:
+            cancelled = await cancel_active_outage()
+            if cancelled is None:
+                return False
+            outage_id, _, _, msg_id, house_msg_id = cancelled
+            state.last_esp_ping = now
+            try:
+                await set_bot_state("last_esp_ping", now.isoformat())
+            except Exception as exc:
+                print("[STATE SAVE ERROR last_esp_ping]", exc)
+            print(
+                f"[FALSE OUTAGE CANCELLED] id={outage_id} boot={boot}"
+                f" elapsed={elapsed_sec}s"
+            )
+            cancelled_messages = (msg_id, house_msg_id)
+
+    if cancelled_messages is not None:
+        await _delete_outage_messages(*cancelled_messages)
+        return True
+
+    return await record_power_on(now)
 
 
 async def check_esp_timeout() -> None:

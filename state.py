@@ -7,6 +7,7 @@ from datetime import datetime
 class ActiveOutage:
     id: int
     start_time: datetime
+    source: str = "esp"
 
 
 @dataclass
