@@ -467,6 +467,79 @@ def get_schedule_summary(now: datetime) -> dict:
     }
 
 
+def _parse_unix_date(ts_val) -> str:
+    if ts_val is None:
+        return ""
+    try:
+        return datetime.fromtimestamp(int(ts_val), TZ).strftime("%Y-%m-%d")
+    except (ValueError, TypeError):
+        return ""
+
+
+def _cached_day_payload(date_str: str) -> dict:
+    rec = get_schedule_record(date_str)
+    return {
+        "date": date_str,
+        "status": rec.status if rec else "",
+        "slots": list(rec.slots) if rec else [],
+    }
+
+
+def _extract_fact_by_date(data: dict) -> dict[str, dict]:
+    fact_data = (data.get("fact") or {}).get("data") or {}
+    by_date: dict[str, dict] = {}
+    for ts_str, groups in fact_data.items():
+        dt_str = _parse_unix_date(ts_str)
+        if dt_str and isinstance(groups, dict):
+            by_date[dt_str] = groups
+    return by_date
+
+
+async def _sync_day_schedule(
+    date_str: str,
+    status: str,
+    slots: list[str],
+    *,
+    is_tomorrow: bool,
+    force_send: bool,
+    silent_if_empty: bool,
+    was_completely_empty: bool,
+    commit_sha: str | None,
+) -> None:
+    payload_hash = f"{status}|{','.join(slots)}"
+    prev = get_schedule_record(date_str)
+    is_new = prev is None
+    is_changed = prev is not None and prev.payload_hash != payload_hash
+
+    if is_new or is_changed:
+        await save_schedule(date_str, status, slots, payload_hash)
+
+    suppress_initial = (
+        silent_if_empty and was_completely_empty and is_new and not force_send
+    )
+    if suppress_initial or not (force_send or is_new or is_changed):
+        return
+
+    day_ru = "завтра" if is_tomorrow else "сегодня"
+    day_uk = "завтра" if is_tomorrow else "сьогодні"
+    if is_changed and not force_send:
+        title_ru = f"Обновился график на {day_ru}"
+        title_uk = f"Оновився графік на {day_uk}"
+    else:
+        title_ru = f"График на {day_ru}"
+        title_uk = f"Графік на {day_uk}"
+
+    await _send_schedule_both(
+        title_ru,
+        title_uk,
+        date_str,
+        status,
+        slots,
+        is_tomorrow=is_tomorrow,
+        commit_sha=commit_sha,
+    )
+
+
 async def fetch_yasno_schedule(
     force_send: bool = False,
     silent_if_empty: bool = False,
@@ -477,23 +550,13 @@ async def fetch_yasno_schedule(
 
     commit_sha, unchanged = await _resolve_latest_commit_sha()
     if unchanged and not force_send and today_date in state.schedules:
-        today_rec = get_schedule_record(today_date)
-        tomorrow_rec = get_schedule_record(tomorrow_date)
         return {
             "ok": True,
             "unchanged": True,
             "commit": commit_sha,
             "group": DTEK_GROUP,
-            "today": {
-                "date": today_date,
-                "status": today_rec.status if today_rec else "",
-                "slots": list(today_rec.slots) if today_rec else [],
-            },
-            "tomorrow": {
-                "date": tomorrow_date,
-                "status": tomorrow_rec.status if tomorrow_rec else "",
-                "slots": list(tomorrow_rec.slots) if tomorrow_rec else [],
-            },
+            "today": _cached_day_payload(today_date),
+            "tomorrow": _cached_day_payload(tomorrow_date),
         }
 
     json_url = (
@@ -515,16 +578,8 @@ async def fetch_yasno_schedule(
         print("[DTEK JSON ERROR]", exc)
         return {"ok": False, "error": str(exc)}
 
-    fact_data = (data.get("fact") or {}).get("data") or {}
-    by_date: dict[str, dict] = {}
-    for ts_str, groups in fact_data.items():
-        try:
-            dt_str = datetime.fromtimestamp(int(ts_str), TZ).strftime("%Y-%m-%d")
-            if isinstance(groups, dict):
-                by_date[dt_str] = groups
-        except (ValueError, TypeError):
-            continue
-
+    by_date = _extract_fact_by_date(data)
+    fact_today_date = _parse_unix_date((data.get("fact") or {}).get("today"))
     group_key = f"GPV{DTEK_GROUP}"
 
     was_completely_empty = len(state.schedules) == 0
@@ -535,37 +590,22 @@ async def fetch_yasno_schedule(
     today_status = ""
     today_slots: list[str] = _extract_dtek_slots(today_hours) if today_hours else []
 
-    if is_emergency:
+    if is_emergency and (today_hours or fact_today_date == today_date):
         today_status = "EmergencyShutdowns"
     elif today_hours:
         today_status = "ScheduleApplies"
 
     if today_status:
-        today_hash = f"{today_status}|{','.join(today_slots)}"
-        prev_today = get_schedule_record(today_date)
-        changed_today = prev_today is not None and prev_today.payload_hash != today_hash
-
-        if prev_today is None or changed_today:
-            await save_schedule(today_date, today_status, today_slots, today_hash)
-
-        if force_send:
-            await _send_schedule_both(
-                "График на сегодня",
-                "Графік на сьогодні",
-                today_date,
-                today_status,
-                today_slots,
-                commit_sha=commit_sha,
-            )
-        elif changed_today:
-            await _send_schedule_both(
-                "Обновился график на сегодня",
-                "Оновився графік на сьогодні",
-                today_date,
-                today_status,
-                today_slots,
-                commit_sha=commit_sha,
-            )
+        await _sync_day_schedule(
+            today_date,
+            today_status,
+            today_slots,
+            is_tomorrow=False,
+            force_send=force_send,
+            silent_if_empty=silent_if_empty,
+            was_completely_empty=was_completely_empty,
+            commit_sha=commit_sha,
+        )
 
     tomorrow_groups = by_date.get(tomorrow_date) or {}
     tomorrow_hours = tomorrow_groups.get(group_key) or tomorrow_groups.get(DTEK_GROUP)
@@ -575,33 +615,16 @@ async def fetch_yasno_schedule(
     if tomorrow_hours:
         tomorrow_status = "ScheduleApplies"
         tomorrow_slots = _extract_dtek_slots(tomorrow_hours)
-        tomorrow_hash = f"{tomorrow_status}|{','.join(tomorrow_slots)}"
-        prev_tomorrow = get_schedule_record(tomorrow_date)
-        is_new = prev_tomorrow is None
-        is_changed = prev_tomorrow is not None and prev_tomorrow.payload_hash != tomorrow_hash
-
-        if is_new or is_changed:
-            await save_schedule(
-                tomorrow_date, tomorrow_status, tomorrow_slots, tomorrow_hash
-            )
-
-        suppress_initial = silent_if_empty and was_completely_empty and is_new and not force_send
-        if not suppress_initial and (force_send or is_new or is_changed):
-            title_ru = (
-                "Обновился график на завтра" if is_changed else "График на завтра"
-            )
-            title_uk = (
-                "Оновився графік на завтра" if is_changed else "Графік на завтра"
-            )
-            await _send_schedule_both(
-                title_ru,
-                title_uk,
-                tomorrow_date,
-                tomorrow_status,
-                tomorrow_slots,
-                is_tomorrow=True,
-                commit_sha=commit_sha,
-            )
+        await _sync_day_schedule(
+            tomorrow_date,
+            tomorrow_status,
+            tomorrow_slots,
+            is_tomorrow=True,
+            force_send=force_send,
+            silent_if_empty=silent_if_empty,
+            was_completely_empty=was_completely_empty,
+            commit_sha=commit_sha,
+        )
 
     return {
         "ok": True,
