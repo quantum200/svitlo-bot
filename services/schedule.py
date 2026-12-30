@@ -171,7 +171,7 @@ def _is_emergency_attention(data: dict) -> bool:
     if not text:
         return False
     has_emergency = "екстрен" in text or "аварійн" in text
-    schedules_off = "не діють" in text
+    schedules_off = "не діє" in text or "не діють" in text
     return has_emergency and schedules_off
 
 
